@@ -1,0 +1,1004 @@
+import {
+  LevelTheme,
+  TILE_SIZE,
+  TileCode,
+  isSolidTile,
+  tileKey,
+} from '../types/game';
+
+interface NeighborMask {
+  n: boolean;
+  s: boolean;
+  e: boolean;
+  w: boolean;
+  ne: boolean;
+  nw: boolean;
+  se: boolean;
+  sw: boolean;
+}
+
+function hash2D(x: number, y: number): number {
+  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263);
+  n = (n ^ (n >> 13)) * 1274126177;
+  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
+}
+
+function getNeighborMask(
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number,
+  matchCode: TileCode
+): NeighborMask {
+  const same = (x: number, y: number) => tiles[tileKey(x, y)] === matchCode;
+  return {
+    n: same(tx, ty - 1),
+    s: same(tx, ty + 1),
+    e: same(tx + 1, ty),
+    w: same(tx - 1, ty),
+    ne: same(tx + 1, ty - 1),
+    nw: same(tx - 1, ty - 1),
+    se: same(tx + 1, ty + 1),
+    sw: same(tx - 1, ty + 1),
+  };
+}
+
+function traceRoundedTilePath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  s: number,
+  rTL: number,
+  rTR: number,
+  rBR: number,
+  rBL: number
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + rTL, y);
+  ctx.lineTo(x + s - rTR, y);
+  if (rTR > 0) ctx.quadraticCurveTo(x + s, y, x + s, y + rTR);
+  ctx.lineTo(x + s, y + s - rBR);
+  if (rBR > 0) ctx.quadraticCurveTo(x + s, y + s, x + s - rBR, y + s);
+  ctx.lineTo(x + rBL, y + s);
+  if (rBL > 0) ctx.quadraticCurveTo(x, y + s, x, y + s - rBL);
+  ctx.lineTo(x, y + rTL);
+  if (rTL > 0) ctx.quadraticCurveTo(x, y, x + rTL, y);
+  ctx.closePath();
+}
+
+/**
+ * Seamless 8-neighbor auto-tiling Grass Turf block (Super Mario Maker 2 style):
+ * Connects horizontally, vertically down, in steps, arches, pillars, and overhangs.
+ */
+function drawGrassTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number,
+  time: number
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const m = getNeighborMask(tiles, tx, ty, 'g');
+  const seed = hash2D(tx, ty);
+
+  const r = 7;
+  const rTL = !m.n && !m.w ? r : 0;
+  const rTR = !m.n && !m.e ? r : 0;
+  const rBR = !m.s && !m.e ? r : 0;
+  const rBL = !m.s && !m.w ? r : 0;
+
+  ctx.save();
+  traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
+  ctx.clip();
+
+  // Rich organic soil base with vertical depth variation
+  const soilGrad = ctx.createLinearGradient(x, y, x, y + s);
+  if (!m.n) {
+    soilGrad.addColorStop(0, '#7c4d2d');
+    soilGrad.addColorStop(0.65, '#6b3f24');
+    soilGrad.addColorStop(1, '#5d361e');
+  } else {
+    soilGrad.addColorStop(0, '#6a3e23');
+    soilGrad.addColorStop(1, '#58321b');
+  }
+  ctx.fillStyle = soilGrad;
+  ctx.fillRect(x, y, s, s);
+
+  // Seamless organic strata & pebbles (deterministic per tile so zero flicker)
+  ctx.fillStyle = 'rgba(255, 224, 185, 0.08)';
+  const p1x = x + 5 + Math.floor(seed * 12);
+  const p1y = y + 11 + Math.floor(hash2D(tx + 3, ty) * 12);
+  ctx.beginPath();
+  ctx.ellipse(p1x, p1y, 4.5, 2.8, seed * 1.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(42, 20, 8, 0.22)';
+  const p2x = x + 15 + Math.floor(hash2D(tx, ty + 7) * 11);
+  const p2y = y + 18 + Math.floor(hash2D(tx + 9, ty + 2) * 9);
+  ctx.beginPath();
+  ctx.ellipse(p2x, p2y, 3.8, 2.4, -seed, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (seed > 0.45) {
+    ctx.fillStyle = 'rgba(161, 114, 77, 0.24)';
+    ctx.fillRect(x + 6 + Math.floor(seed * 14), y + 23, 5, 3);
+  }
+
+  // Exposed Left / Right Cliff Bark Rims (so vertical columns look seamless & sculpted!)
+  if (!m.w) {
+    ctx.fillStyle = '#472613';
+    ctx.fillRect(x, y, 3.5, s);
+    ctx.fillStyle = '#8b5a36';
+    ctx.fillRect(x + 3.5, y, 2, s);
+  }
+  if (!m.e) {
+    ctx.fillStyle = '#3f2110';
+    ctx.fillRect(x + s - 3.5, y, 3.5, s);
+    ctx.fillStyle = '#502c17';
+    ctx.fillRect(x + s - 5.5, y, 2, s);
+  }
+
+  // Exposed Underside Shadow Rim
+  if (!m.s) {
+    ctx.fillStyle = '#3b1e0e';
+    ctx.fillRect(x, y + s - 4.5, s, 4.5);
+    ctx.fillStyle = '#4f2a15';
+    ctx.fillRect(x, y + s - 6.5, s, 2);
+  }
+
+  // Inner Corner Concave Shadows / Grass Wraps (for L-shapes, stairs & T-junctions!)
+  if (m.n && m.w && !m.nw) {
+    // Inner top-left step corner -> lush grass corner wrap!
+    ctx.fillStyle = '#1f7a3f';
+    ctx.beginPath();
+    ctx.arc(x, y, 10, 0, Math.PI * 0.5);
+    ctx.fill();
+    ctx.fillStyle = '#4ade80';
+    ctx.beginPath();
+    ctx.arc(x, y, 6.5, 0, Math.PI * 0.5);
+    ctx.fill();
+  }
+  if (m.n && m.e && !m.ne) {
+    // Inner top-right step corner -> lush grass corner wrap!
+    ctx.fillStyle = '#1f7a3f';
+    ctx.beginPath();
+    ctx.arc(x + s, y, 10, Math.PI * 0.5, Math.PI);
+    ctx.fill();
+    ctx.fillStyle = '#4ade80';
+    ctx.beginPath();
+    ctx.arc(x + s, y, 6.5, Math.PI * 0.5, Math.PI);
+    ctx.fill();
+  }
+  if (m.s && m.w && !m.sw) {
+    ctx.fillStyle = '#3b1e0e';
+    ctx.beginPath();
+    ctx.arc(x, y + s, 6.5, Math.PI * 1.5, Math.PI * 2);
+    ctx.fill();
+  }
+  if (m.s && m.e && !m.se) {
+    ctx.fillStyle = '#3b1e0e';
+    ctx.beginPath();
+    ctx.arc(x + s, y + s, 6.5, Math.PI, Math.PI * 1.5);
+    ctx.fill();
+  }
+
+  // Lush Seamless Top Grass Turf Cap when North is open
+  if (!m.n) {
+    // Dark grass drop shadow on soil
+    ctx.fillStyle = 'rgba(28, 16, 7, 0.35)';
+    ctx.fillRect(x, y + 8, s, 4);
+
+    // Rich emerald turf body
+    const grassGrad = ctx.createLinearGradient(x, y, x, y + 11);
+    grassGrad.addColorStop(0, '#6ee787');
+    grassGrad.addColorStop(0.35, '#2ec964');
+    grassGrad.addColorStop(1, '#15803d');
+    ctx.fillStyle = grassGrad;
+    ctx.fillRect(x, y, s, 9);
+
+    // Scalloped overhanging grass tufts seamlessly tiling across X
+    ctx.fillStyle = '#15803d';
+    for (let i = 0; i < 4; i++) {
+      const cx = x + 4 + i * 8;
+      const drop = 9.5 + ((tx + i) % 2) * 2.2;
+      ctx.beginPath();
+      ctx.arc(cx, drop - 1.5, 4.2, 0, Math.PI);
+      ctx.fill();
+    }
+
+    // Bright sunlit top rim
+    ctx.fillStyle = '#a7f3a0';
+    ctx.fillRect(x, y, s, 2.5);
+
+    // Corner side grass overhangs when left/right edges are exposed
+    if (!m.w) {
+      ctx.fillStyle = '#16a34a';
+      ctx.fillRect(x, y + 6, 4.5, 7);
+    }
+    if (!m.e) {
+      ctx.fillStyle = '#15803d';
+      ctx.fillRect(x + s - 4.5, y + 6, 4.5, 7);
+    }
+  }
+
+  ctx.restore();
+
+  // Gentle swaying surface grass blades sticking slightly above exposed grass tops
+  if (!m.n) {
+    const sway = Math.sin(time * 2.4 + tx * 0.7) * 1.4;
+    ctx.strokeStyle = '#4ade80';
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    if (seed > 0.25) {
+      ctx.beginPath();
+      ctx.moveTo(x + 9, y + 1);
+      ctx.quadraticCurveTo(x + 9 + sway, y - 3, x + 7 + sway * 1.3, y - 5);
+      ctx.stroke();
+    }
+    if (seed < 0.72) {
+      ctx.beginPath();
+      ctx.moveTo(x + 22, y + 1);
+      ctx.quadraticCurveTo(x + 22 + sway, y - 2.5, x + 24 + sway * 1.2, y - 4.5);
+      ctx.stroke();
+    }
+  }
+
+  // Subtle dark outer outline strictly along exposed edges
+  ctx.strokeStyle = 'rgba(15, 23, 18, 0.45)';
+  ctx.lineWidth = 1.25;
+  if (!m.n) {
+    ctx.beginPath();
+    ctx.moveTo(x + rTL, y + 0.5);
+    ctx.lineTo(x + s - rTR, y + 0.5);
+    ctx.stroke();
+  }
+  if (!m.s) {
+    ctx.beginPath();
+    ctx.moveTo(x + rBL, y + s - 0.5);
+    ctx.lineTo(x + s - rBR, y + s - 0.5);
+    ctx.stroke();
+  }
+  if (!m.w) {
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, y + rTL);
+    ctx.lineTo(x + 0.5, y + s - rBL);
+    ctx.stroke();
+  }
+  if (!m.e) {
+    ctx.beginPath();
+    ctx.moveTo(x + s - 0.5, y + rTR);
+    ctx.lineTo(x + s - 0.5, y + s - rBR);
+    ctx.stroke();
+  }
+}
+
+/**
+ * Seamless 8-neighbor auto-tiling Carved Temple Stone Masonry
+ */
+function drawStoneTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const m = getNeighborMask(tiles, tx, ty, 's');
+  const seed = hash2D(tx, ty);
+
+  const r = 5;
+  const rTL = !m.n && !m.w ? r : 0;
+  const rTR = !m.n && !m.e ? r : 0;
+  const rBR = !m.s && !m.e ? r : 0;
+  const rBL = !m.s && !m.w ? r : 0;
+
+  ctx.save();
+  traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
+  ctx.clip();
+
+  // Slate stone base
+  const grad = ctx.createLinearGradient(x, y, x, y + s);
+  grad.addColorStop(0, '#64748b');
+  grad.addColorStop(1, '#475569');
+  ctx.fillStyle = grad;
+  ctx.fillRect(x, y, s, s);
+
+  // Running bond brick mortar lines that line up seamlessly across neighboring stone blocks!
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  // Mid horizontal mortar
+  ctx.moveTo(x, y + s * 0.5);
+  ctx.lineTo(x + s, y + s * 0.5);
+  // Staggered vertical joints
+  const topJoint = (tx + ty) % 2 === 0 ? s * 0.5 : s * 0.25;
+  const botJoint = (tx + ty) % 2 === 0 ? s * 0.15 : s * 0.72;
+  ctx.moveTo(x + topJoint, y);
+  ctx.lineTo(x + topJoint, y + s * 0.5);
+  ctx.moveTo(x + botJoint, y + s * 0.5);
+  ctx.lineTo(x + botJoint, y + s);
+  ctx.stroke();
+
+  // Subtle carved stone specular variation
+  if (seed > 0.5) {
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.08)';
+    ctx.fillRect(x + 2, y + 2, s * 0.45, s * 0.42);
+  } else {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.1)';
+    ctx.fillRect(x + s * 0.45, y + s * 0.52, s * 0.5, s * 0.42);
+  }
+
+  // Chiseled outer bevels on exposed faces
+  if (!m.n) {
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(x, y, s, 3);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(x, y + 3, s, 2.5);
+  }
+  if (!m.w) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(x, y, 3, s);
+  }
+  if (!m.e) {
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(x + s - 3.5, y, 3.5, s);
+  }
+  if (!m.s) {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(x, y + s - 4, s, 4);
+  }
+
+  // Inner corner bevel highlights
+  if (m.n && m.w && !m.nw) {
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(x, y, 5, 5);
+  }
+  if (m.n && m.e && !m.ne) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(x + s - 5, y, 5, 5);
+  }
+  if (m.s && m.w && !m.sw) {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(x, y + s - 5, 5, 5);
+  }
+  if (m.s && m.e && !m.se) {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(x + s - 5, y + s - 5, 5, 5);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Seamless Horizontal Auto-Tiling Timber Semisolid Bridge
+ */
+function drawBridgeTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const left = tiles[tileKey(tx - 1, ty)] === 'p';
+  const right = tiles[tileKey(tx + 1, ty)] === 'p';
+
+  const plankH = 12;
+  const rL = left ? 0 : 4;
+  const rR = right ? 0 : 4;
+
+  // Underside support timber beam
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(x + (left ? 0 : 4), y + plankH - 1, s - (left ? 0 : 4) - (right ? 0 : 4), 5);
+
+  // Main warm wood deck
+  ctx.save();
+  traceRoundedTilePath(ctx, x, y, s, rL, rR, 0, 0);
+  ctx.clip();
+
+  const woodGrad = ctx.createLinearGradient(x, y, x, y + plankH);
+  woodGrad.addColorStop(0, '#f59e0b');
+  woodGrad.addColorStop(0.28, '#d97706');
+  woodGrad.addColorStop(1, '#92400e');
+  ctx.fillStyle = woodGrad;
+  ctx.fillRect(x, y, s, plankH);
+
+  // Individual plank divisions
+  ctx.fillStyle = 'rgba(69, 26, 3, 0.45)';
+  ctx.fillRect(x + s * 0.5 - 0.75, y, 1.5, plankH);
+  if (!left) ctx.fillRect(x, y, 2, plankH);
+  if (!right) ctx.fillRect(x + s - 2, y, 2, plankH);
+
+  // Top warm highlight
+  ctx.fillStyle = '#fde68a';
+  ctx.fillRect(x, y, s, 2);
+
+  // Iron rivets
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.arc(x + 7, y + 6, 1.5, 0, Math.PI * 2);
+  ctx.arc(x + s - 7, y + 6, 1.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/**
+ * Seamless 8-neighbor Auto-Tiling Glacial Ice Block
+ */
+function drawIceTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const m = getNeighborMask(tiles, tx, ty, 'i');
+
+  const r = 6;
+  const rTL = !m.n && !m.w ? r : 0;
+  const rTR = !m.n && !m.e ? r : 0;
+  const rBR = !m.s && !m.e ? r : 0;
+  const rBL = !m.s && !m.w ? r : 0;
+
+  ctx.save();
+  traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
+  ctx.clip();
+
+  const iceGrad = ctx.createLinearGradient(x, y, x + s, y + s);
+  iceGrad.addColorStop(0, '#bae6fd');
+  iceGrad.addColorStop(0.5, '#38bdf8');
+  iceGrad.addColorStop(1, '#0284c7');
+  ctx.fillStyle = iceGrad;
+  ctx.fillRect(x, y, s, s);
+
+  // Diagonal crystal reflection band
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+  ctx.beginPath();
+  ctx.moveTo(x + 4, y);
+  ctx.lineTo(x + 14, y);
+  ctx.lineTo(x, y + 14);
+  ctx.lineTo(x, y + 4);
+  ctx.closePath();
+  ctx.fill();
+
+  // Frosted outer edge rims
+  if (!m.n) {
+    ctx.fillStyle = '#f0f9ff';
+    ctx.fillRect(x, y, s, 4);
+  }
+  if (!m.w) {
+    ctx.fillStyle = 'rgba(240, 249, 255, 0.7)';
+    ctx.fillRect(x, y, 3, s);
+  }
+  if (!m.e) {
+    ctx.fillStyle = 'rgba(7, 89, 133, 0.55)';
+    ctx.fillRect(x + s - 3, y, 3, s);
+  }
+  if (!m.s) {
+    ctx.fillStyle = 'rgba(7, 89, 133, 0.75)';
+    ctx.fillRect(x, y + s - 4, s, 4);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Auto-Connecting Luminous Gravity Field Zones (Up, Down, Left, Right)
+ */
+function drawGravityFieldTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number,
+  code: 'gu' | 'gd' | 'gl' | 'gr',
+  time: number
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const m = getNeighborMask(tiles, tx, ty, code);
+
+  const palette = {
+    gu: { bg: 'rgba(34, 211, 238, 0.22)', edge: '#22d3ee', arrow: '#a5f3fc', dirX: 0, dirY: -1 },
+    gd: { bg: 'rgba(251, 191, 36, 0.22)', edge: '#fbbf24', arrow: '#fef08a', dirX: 0, dirY: 1 },
+    gl: { bg: 'rgba(52, 211, 153, 0.22)', edge: '#34d399', arrow: '#a7f3d0', dirX: -1, dirY: 0 },
+    gr: { bg: 'rgba(251, 113, 133, 0.22)', edge: '#fb7185', arrow: '#fecdd3', dirX: 1, dirY: 0 },
+  }[code];
+
+  const pulse = 0.85 + Math.sin(time * 3.5 + (tx + ty) * 0.45) * 0.15;
+
+  ctx.save();
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(x, y, s, s);
+
+  // Seamless luminous perimeter only on outer exposed edges of the field zone
+  ctx.fillStyle = palette.edge;
+  ctx.globalAlpha = 0.75 * pulse;
+  const bw = 2.5;
+  if (!m.n) ctx.fillRect(x, y, s, bw);
+  if (!m.s) ctx.fillRect(x, y + s - bw, s, bw);
+  if (!m.w) ctx.fillRect(x, y, bw, s);
+  if (!m.e) ctx.fillRect(x + s - bw, y, bw, s);
+
+  // Animated streaming directional chevrons inside the field
+  ctx.beginPath();
+  ctx.rect(x, y, s, s);
+  ctx.clip();
+
+  const phase = (time * 1.45) % 1;
+  ctx.strokeStyle = palette.arrow;
+  ctx.lineWidth = 2.2;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  for (let i = -1; i <= 1; i++) {
+    const offset = (phase + i) * s;
+    const cx = x + s * 0.5 + palette.dirX * (offset - s * 0.5);
+    const cy = y + s * 0.5 + palette.dirY * (offset - s * 0.5);
+    const distFromCenter =
+      Math.abs(cx - (x + s * 0.5)) / (s * 0.65) + Math.abs(cy - (y + s * 0.5)) / (s * 0.65);
+    ctx.globalAlpha = Math.max(0, 0.9 - distFromCenter * 0.65);
+
+    ctx.beginPath();
+    if (code === 'gu') {
+      ctx.moveTo(cx - 6, cy + 3);
+      ctx.lineTo(cx, cy - 3.5);
+      ctx.lineTo(cx + 6, cy + 3);
+    } else if (code === 'gd') {
+      ctx.moveTo(cx - 6, cy - 3);
+      ctx.lineTo(cx, cy + 3.5);
+      ctx.lineTo(cx + 6, cy - 3);
+    } else if (code === 'gl') {
+      ctx.moveTo(cx + 3, cy - 6);
+      ctx.lineTo(cx - 3.5, cy);
+      ctx.lineTo(cx + 3, cy + 6);
+    } else {
+      ctx.moveTo(cx - 3, cy - 6);
+      ctx.lineTo(cx + 3.5, cy);
+      ctx.lineTo(cx - 3, cy + 6);
+    }
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawSpikesTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+
+  // Auto-orient spikes onto whichever adjacent block is solid
+  const solidS = isSolidTile(tiles[tileKey(tx, ty + 1)]);
+  const solidN = isSolidTile(tiles[tileKey(tx, ty - 1)]);
+  const solidW = isSolidTile(tiles[tileKey(tx - 1, ty)]);
+  const solidE = isSolidTile(tiles[tileKey(tx + 1, ty)]);
+
+  let rot = 0; // pointing UP (standing on floor)
+  if (!solidS) {
+    if (solidN) rot = Math.PI;
+    else if (solidW) rot = Math.PI * 0.5;
+    else if (solidE) rot = -Math.PI * 0.5;
+  }
+
+  ctx.save();
+  ctx.translate(x + s * 0.5, y + s * 0.5);
+  ctx.rotate(rot);
+  ctx.translate(-s * 0.5, -s * 0.5);
+
+  // Dark steel base bar
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(2, s - 5, s - 4, 5);
+
+  // Three crisp metallic spikes with crimson tips
+  for (let i = 0; i < 3; i++) {
+    const sx = 2 + i * 9.33;
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(sx, s - 4);
+    ctx.lineTo(sx + 4.66, 7);
+    ctx.lineTo(sx + 9.33, s - 4);
+    ctx.closePath();
+    ctx.fill();
+
+    // Right-side shadow facet
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.moveTo(sx + 4.66, 7);
+    ctx.lineTo(sx + 9.33, s - 4);
+    ctx.lineTo(sx + 4.66, s - 4);
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle danger crimson tip
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath();
+    ctx.moveTo(sx + 3.1, 12.5);
+    ctx.lineTo(sx + 4.66, 7);
+    ctx.lineTo(sx + 6.2, 12.5);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawSpringTile(
+  ctx: CanvasRenderingContext2D,
+  tx: number,
+  ty: number,
+  time: number,
+  bouncePhase: number
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const compress = bouncePhase > 0 ? Math.sin(bouncePhase * Math.PI) * 7 : Math.sin(time * 3) * 0.8;
+
+  ctx.save();
+  // Base pedestal
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(x + 4, y + s - 6, s - 8, 6);
+
+  // Coil spring zigzag
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(x + 10, y + s - 6);
+  ctx.lineTo(x + s - 10, y + 18 + compress * 0.5);
+  ctx.lineTo(x + 10, y + 13 + compress * 0.75);
+  ctx.stroke();
+
+  // Cushioned bouncy pink-coral cap
+  const capY = y + 9 + compress;
+  ctx.fillStyle = '#ec4899';
+  ctx.beginPath();
+  ctx.roundRect(x + 2, capY, s - 4, 9, [6, 6, 2, 2]);
+  ctx.fill();
+  ctx.fillStyle = '#fbcfe8';
+  ctx.beginPath();
+  ctx.roundRect(x + 6, capY + 2, s - 12, 3, 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawCoinTile(ctx: CanvasRenderingContext2D, tx: number, ty: number, time: number) {
+  const s = TILE_SIZE;
+  const cx = tx * s + s * 0.5;
+  const cy = ty * s + s * 0.5 + Math.sin(time * 3.8 + tx * 0.9) * 3.2;
+  const spinWidth = Math.max(2.5, Math.abs(Math.cos(time * 3.2 + tx * 0.6)) * 10);
+
+  ctx.save();
+  // Soft warm glow
+  ctx.fillStyle = 'rgba(250, 204, 21, 0.22)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 13, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Gold coin body
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, spinWidth, 10, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath();
+  ctx.ellipse(cx - spinWidth * 0.12, cy, spinWidth * 0.72, 7.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Center sheen bar
+  if (spinWidth > 4) {
+    ctx.fillStyle = '#fef9c3';
+    ctx.fillRect(cx - 1.2, cy - 4.5, 2.4, 9);
+  }
+  ctx.restore();
+}
+
+function drawCheckpointTile(
+  ctx: CanvasRenderingContext2D,
+  tx: number,
+  ty: number,
+  time: number,
+  activated: boolean
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+
+  ctx.save();
+  // Stone base & flagpole
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(x + 8, y + s - 5, 16, 5);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillRect(x + 14.5, y + 3, 3, s - 8);
+  ctx.fillStyle = activated ? '#fde047' : '#94a3b8';
+  ctx.beginPath();
+  ctx.arc(x + 16, y + 3, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Smooth waving banner
+  const wave = Math.sin(time * 5 + tx) * 2.5;
+  ctx.fillStyle = activated ? '#10b981' : '#3b82f6';
+  ctx.beginPath();
+  ctx.moveTo(x + 17.5, y + 5);
+  ctx.quadraticCurveTo(x + 25, y + 5 + wave, x + 31, y + 9 + wave * 0.7);
+  ctx.lineTo(x + 17.5, y + 16);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawSpawnTile(ctx: CanvasRenderingContext2D, tx: number, ty: number, time: number) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const pulse = 0.75 + Math.sin(time * 3) * 0.25;
+
+  ctx.save();
+  // Luminous emerald beam
+  const beam = ctx.createLinearGradient(x, y + s, x, y);
+  beam.addColorStop(0, `rgba(74, 222, 128, ${0.35 * pulse})`);
+  beam.addColorStop(1, 'rgba(74, 222, 128, 0)');
+  ctx.fillStyle = beam;
+  ctx.fillRect(x + 5, y + 2, s - 10, s - 6);
+
+  // Pedestal base
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.roundRect(x + 3, y + s - 7, s - 6, 7, [4, 4, 1, 1]);
+  ctx.fill();
+  ctx.fillStyle = '#4ade80';
+  ctx.fillRect(x + 7, y + s - 5, s - 14, 2.5);
+  ctx.restore();
+}
+
+function drawGoalTile(ctx: CanvasRenderingContext2D, tx: number, ty: number, time: number) {
+  const s = TILE_SIZE;
+  const cx = tx * s + s * 0.5;
+  const cy = ty * s + s * 0.5;
+
+  ctx.save();
+  // Swirling radiant portal aura
+  const aura = ctx.createRadialGradient(cx, cy, 2, cx, cy, 20);
+  aura.addColorStop(0, 'rgba(254, 240, 138, 0.95)');
+  aura.addColorStop(0.5, 'rgba(245, 158, 11, 0.55)');
+  aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 20, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Carved golden arch frame
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(cx, cy - 2, 13, Math.PI, 0);
+  ctx.lineTo(cx + 13, ty * s + s - 1);
+  ctx.moveTo(cx - 13, cy - 2);
+  ctx.lineTo(cx - 13, ty * s + s - 1);
+  ctx.stroke();
+
+  // Inner spinning energy ring
+  ctx.strokeStyle = '#fef9c3';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 7 + Math.sin(time * 5) * 1.5, time * 3, time * 3 + Math.PI * 1.35);
+  ctx.stroke();
+  ctx.restore();
+}
+
+export function drawTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number,
+  code: TileCode,
+  time: number,
+  options?: {
+    collectedCoins?: Set<string>;
+    activeCheckpointKey?: string | null;
+    springTimers?: Map<string, number>;
+  }
+) {
+  const key = tileKey(tx, ty);
+  switch (code) {
+    case 'g':
+      drawGrassTile(ctx, tiles, tx, ty, time);
+      break;
+    case 's':
+      drawStoneTile(ctx, tiles, tx, ty);
+      break;
+    case 'p':
+      drawBridgeTile(ctx, tiles, tx, ty);
+      break;
+    case 'i':
+      drawIceTile(ctx, tiles, tx, ty);
+      break;
+    case 'gu':
+    case 'gd':
+    case 'gl':
+    case 'gr':
+      drawGravityFieldTile(ctx, tiles, tx, ty, code, time);
+      break;
+    case 'k':
+      drawSpikesTile(ctx, tiles, tx, ty);
+      break;
+    case 'sp':
+      drawSpringTile(ctx, tx, ty, time, options?.springTimers?.get(key) ?? 0);
+      break;
+    case 'c':
+      if (!options?.collectedCoins?.has(key)) {
+        drawCoinTile(ctx, tx, ty, time);
+      }
+      break;
+    case 'ch':
+      drawCheckpointTile(ctx, tx, ty, time, options?.activeCheckpointKey === key);
+      break;
+    case 'st':
+      drawSpawnTile(ctx, tx, ty, time);
+      break;
+    case 'go':
+      drawGoalTile(ctx, tx, ty, time);
+      break;
+  }
+}
+
+export interface ThemePalette {
+  skyTop: string;
+  skyMid: string;
+  skyBot: string;
+  sunColor: string;
+  mountainFar: string;
+  mountainNear: string;
+  cloudColor: string;
+  gridColor: string;
+}
+
+export const THEME_PALETTES: Record<LevelTheme, ThemePalette> = {
+  meadow: {
+    skyTop: '#1d4ed8',
+    skyMid: '#38bdf8',
+    skyBot: '#fef3c7',
+    sunColor: 'rgba(254, 240, 138, 0.7)',
+    mountainFar: '#60a5fa',
+    mountainNear: '#2d6a4f',
+    cloudColor: 'rgba(255, 255, 255, 0.72)',
+    gridColor: 'rgba(15, 23, 42, 0.14)',
+  },
+  sunset: {
+    skyTop: '#312e81',
+    skyMid: '#db2777',
+    skyBot: '#fdba74',
+    sunColor: 'rgba(253, 224, 71, 0.78)',
+    mountainFar: '#7e22ce',
+    mountainNear: '#4c1d95',
+    cloudColor: 'rgba(254, 215, 170, 0.55)',
+    gridColor: 'rgba(255, 255, 255, 0.13)',
+  },
+  twilight: {
+    skyTop: '#020617',
+    skyMid: '#0f172a',
+    skyBot: '#1e3a5f',
+    sunColor: 'rgba(186, 230, 253, 0.55)',
+    mountainFar: '#1e293b',
+    mountainNear: '#0f172a',
+    cloudColor: 'rgba(148, 163, 184, 0.18)',
+    gridColor: 'rgba(148, 163, 184, 0.14)',
+  },
+  alpine: {
+    skyTop: '#0369a1',
+    skyMid: '#7dd3fc',
+    skyBot: '#e0f2fe',
+    sunColor: 'rgba(255, 255, 255, 0.85)',
+    mountainFar: '#94a3b8',
+    mountainNear: '#475569',
+    cloudColor: 'rgba(255, 255, 255, 0.85)',
+    gridColor: 'rgba(15, 23, 42, 0.14)',
+  },
+};
+
+export function drawParallaxBackdrop(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  camX: number,
+  camY: number,
+  theme: LevelTheme,
+  time: number
+) {
+  const pal = THEME_PALETTES[theme];
+
+  // Rich atmospheric sky gradient
+  const sky = ctx.createLinearGradient(0, 0, 0, height);
+  sky.addColorStop(0, pal.skyTop);
+  sky.addColorStop(0.58, pal.skyMid);
+  sky.addColorStop(1, pal.skyBot);
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, width, height);
+
+  // Sun / Moon disc with soft atmospheric halo
+  const sunX = width * 0.76 - camX * 0.03;
+  const sunY = height * 0.22 - camY * 0.02;
+  const halo = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, 120);
+  halo.addColorStop(0, pal.sunColor);
+  halo.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(sunX, sunY, 120, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(255, 252, 235, 0.9)';
+  ctx.beginPath();
+  ctx.arc(sunX, sunY, 24, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Twinkling stars for twilight theme
+  if (theme === 'twilight') {
+    ctx.fillStyle = '#f8fafc';
+    for (let i = 0; i < 36; i++) {
+      const sx = ((i * 197) % (width + 200)) - ((camX * 0.04) % (width + 200));
+      const sy = (i * 89) % (height * 0.55);
+      const alpha = 0.3 + 0.65 * Math.abs(Math.sin(time * 1.4 + i));
+      ctx.globalAlpha = alpha;
+      ctx.fillRect(((sx % width) + width) % width, sy, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Soft drifting clouds
+  ctx.fillStyle = pal.cloudColor;
+  for (let i = 0; i < 7; i++) {
+    const rawX = i * 290 + time * (8 + (i % 3) * 3) - camX * 0.12;
+    const cx = ((rawX % (width + 320)) + (width + 320)) % (width + 320) - 160;
+    const cy = 62 + (i % 4) * 52 - camY * 0.05;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, 56, 18, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx - 28, cy + 5, 34, 14, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx + 30, cy + 4, 38, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Far parallax mountain range
+  ctx.fillStyle = pal.mountainFar;
+  ctx.globalAlpha = 0.45;
+  ctx.beginPath();
+  ctx.moveTo(0, height);
+  const farStep = 140;
+  const farOffset = -(camX * 0.18) % farStep;
+  for (let sx = farOffset - farStep; sx <= width + farStep * 2; sx += farStep) {
+    const idx = Math.floor((sx - farOffset + camX * 0.18) / farStep);
+    const peakH = 140 + Math.abs(Math.sin(idx * 1.7)) * 120;
+    ctx.lineTo(sx, height - peakH - camY * 0.06);
+  }
+  ctx.lineTo(width, height);
+  ctx.closePath();
+  ctx.fill();
+
+  // Near parallax rolling hills
+  ctx.fillStyle = pal.mountainNear;
+  ctx.globalAlpha = 0.55;
+  ctx.beginPath();
+  ctx.moveTo(0, height);
+  const nearStep = 180;
+  const nearOffset = -(camX * 0.32) % nearStep;
+  for (let sx = nearOffset - nearStep; sx <= width + nearStep * 2; sx += nearStep) {
+    const idx = Math.floor((sx - nearOffset + camX * 0.32) / nearStep);
+    const hillH = 75 + Math.abs(Math.cos(idx * 2.1)) * 65;
+    ctx.lineTo(sx, height - hillH - camY * 0.1);
+  }
+  ctx.lineTo(width, height);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}

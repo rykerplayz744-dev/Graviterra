@@ -1,0 +1,244 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Global Hardened Primitives ===
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidTheme(val) {
+      return val is string && val in ['meadow', 'sunset', 'twilight', 'alpine'];
+    }
+
+    // === Validation Blueprints (Anti-Update-Gap) ===
+    function isValidUserPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'username', 'avatarColor', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'username', 'avatarColor', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 24
+        && isValidColor(data.avatarColor)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'username', 'avatarColor', 'levelsCreated', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'avatarColor', 'levelsCreated', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 24
+        && isValidColor(data.avatarColor)
+        && data.levelsCreated is int && data.levelsCreated >= 0 && data.levelsCreated <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLevel(data, levelId) {
+      return data.keys().hasAll([
+          'id', 'title', 'theme', 'width', 'height',
+          'ownerId', 'ownerName', 'isPublic', 'allowCollab',
+          'tiles', 'playCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'theme', 'width', 'height',
+          'ownerId', 'ownerName', 'isPublic', 'allowCollab',
+          'tiles', 'playCount', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == levelId && data.id.size() <= 64 && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 60
+        && isValidTheme(data.theme)
+        && data.width is int && data.width == 64
+        && data.height is int && data.height == 32
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 24
+        && data.isPublic is bool
+        && data.allowCollab is bool
+        && data.tiles is map && data.tiles.size() <= 1600
+        && data.playCount is int && data.playCount >= 0 && data.playCount <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPresence(data, userId) {
+      return data.keys().hasAll(['uid', 'username', 'avatarColor', 'mode', 'x', 'y', 'gravX', 'gravY', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'avatarColor', 'mode', 'x', 'y', 'gravX', 'gravY', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 24
+        && isValidColor(data.avatarColor)
+        && data.mode is string && data.mode in ['build', 'play']
+        && data.x is number && data.x >= -400 && data.x <= 4000
+        && data.y is number && data.y >= -400 && data.y <= 2400
+        && data.gravX is int && data.gravX in [-1, 0, 1]
+        && data.gravY is int && data.gravY in [-1, 0, 1]
+        && data.updatedAt is timestamp;
+    }
+
+    // === Private User Accounts (PII Strictly Isolated to Owner) ===
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPrivate(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPrivate(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarColor', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+    }
+
+    // === Non-PII Public Profiles ===
+    match /publicProfiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().levelsCreated == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarColor', 'updatedAt'])
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['levelsCreated', 'updatedAt'])
+            && incoming().levelsCreated == existing().levelsCreated + 1
+          )
+        );
+    }
+
+    // === Collaborative Platformer Levels ===
+    match /levels/{levelId} {
+      allow get: if isSignedIn()
+        && isValidId(levelId)
+        && (existing().isPublic == true || existing().ownerId == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (existing().isPublic == true || existing().ownerId == request.auth.uid);
+
+      allow create: if isVerified()
+        && isValidId(levelId)
+        && isValidLevel(incoming(), levelId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().playCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(levelId)
+        && isValidLevel(incoming(), levelId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().ownerName == existing().ownerName
+        && incoming().width == existing().width
+        && incoming().height == existing().height
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner updates settings or tiles
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'theme', 'isPublic', 'allowCollab', 'tiles', 'updatedAt'])
+          )
+          ||
+          // Action 2: Verified collaborator edits tiles on public collaborative level
+          (
+            existing().isPublic == true
+            && existing().allowCollab == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['tiles', 'updatedAt'])
+          )
+          ||
+          // Action 3: Verified player increments playCount by 1 on public level
+          (
+            existing().isPublic == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['playCount', 'updatedAt'])
+            && incoming().playCount == existing().playCount + 1
+          )
+        );
+
+      allow delete: if isVerified()
+        && isValidId(levelId)
+        && existing().ownerId == request.auth.uid;
+
+      // === Master-Gated Serverless Presence Subcollection (Vercel Fallback) ===
+      match /presence/{userId} {
+        function parentLevel() {
+          return get(/databases/$(database)/documents/levels/$(levelId));
+        }
+
+        function canAccessParentLevel() {
+          return exists(/databases/$(database)/documents/levels/$(levelId))
+            && (parentLevel().data.isPublic == true || parentLevel().data.ownerId == request.auth.uid);
+        }
+
+        allow get: if isSignedIn() && isValidId(levelId) && isValidId(userId) && canAccessParentLevel();
+        allow list: if isSignedIn() && isValidId(levelId) && canAccessParentLevel();
+
+        allow create: if isVerified()
+          && isValidId(levelId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidPresence(incoming(), userId)
+          && incoming().updatedAt == request.time
+          && canAccessParentLevel();
+
+        allow update: if isVerified()
+          && isValidId(levelId)
+          && isValidId(userId)
+          && isOwner(userId)
+          && isValidPresence(incoming(), userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarColor', 'mode', 'x', 'y', 'gravX', 'gravY', 'updatedAt'])
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && canAccessParentLevel();
+
+        allow delete: if isVerified()
+          && isValidId(levelId)
+          && isValidId(userId)
+          && isOwner(userId);
+      }
+    }
+  }
+}

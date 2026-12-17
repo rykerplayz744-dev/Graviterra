@@ -1,0 +1,208 @@
+{
+  "entities": {
+    "UserPrivateAccount": {
+      "title": "UserPrivateAccount",
+      "description": "Private user account data containing PII isolated to the owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "username": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "avatarColor": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "username", "avatarColor", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII public player identity shown in lobbies and collaborative rooms.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "avatarColor": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "levelsCreated": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "username", "avatarColor", "levelsCreated", "createdAt", "updatedAt"]
+    },
+    "Level": {
+      "title": "Level",
+      "description": "A 2D platformer level with sparse auto-tiling tile map and collaborative flags.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["meadow", "sunset", "twilight", "alpine"]
+        },
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "allowCollab": {
+          "type": "boolean"
+        },
+        "tiles": {
+          "type": "object",
+          "description": "Sparse map of 'x_y' coordinates to short block codes (max 1600 entries)."
+        },
+        "playCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "theme",
+        "width",
+        "height",
+        "ownerId",
+        "ownerName",
+        "isPublic",
+        "allowCollab",
+        "tiles",
+        "playCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPresence": {
+      "title": "RoomPresence",
+      "description": "Fallback real-time player presence for serverless deployments such as Vercel.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "avatarColor": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["build", "play"]
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "gravX": {
+          "type": "integer"
+        },
+        "gravY": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "username", "avatarColor", "mode", "x", "y", "gravX", "gravY", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivateAccount" },
+      "description": "Owner-only private user account documents storing PII."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public player handle and tunic color visible to authenticated players."
+    },
+    "/levels/{levelId}": {
+      "schema": { "$ref": "#/entities/Level" },
+      "description": "Collaborative 2D platformer levels created by accounts."
+    },
+    "/levels/{levelId}/presence/{userId}": {
+      "schema": { "$ref": "#/entities/RoomPresence" },
+      "description": "Serverless fallback presence documents for active players inside a level."
+    }
+  }
+}

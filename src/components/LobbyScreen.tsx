@@ -1,0 +1,652 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { signOut } from 'firebase/auth';
+import {
+  AVATAR_COLORS,
+  LevelRecord,
+  LevelTheme,
+  PlayerProfile,
+} from '../types/game';
+import { LEVEL_TEMPLATES } from '../data/starterLevels';
+import { auth } from '../lib/firebase';
+import {
+  createNewLevel,
+  deleteLevelById,
+  fetchMyLevels,
+  fetchPublicLevels,
+  getLevelById,
+  updatePlayerProfile,
+} from '../lib/levelService';
+import { GraviterraLogo } from './GraviterraLogo';
+import { LevelThumbnail } from './LevelThumbnail';
+import {
+  Check,
+  Loader2,
+  LogOut,
+  Play,
+  Plus,
+  RefreshCw,
+  Trash2,
+  User,
+  Users,
+  X,
+} from 'lucide-react';
+
+interface LobbyScreenProps {
+  profile: PlayerProfile;
+  onProfileUpdate: (next: PlayerProfile) => void;
+  onOpenLevel: (level: LevelRecord, startInPlayMode: boolean) => void;
+}
+
+const THEME_LABELS: Record<LevelTheme, string> = {
+  meadow: 'Sunlit Meadow',
+  sunset: 'Amber Sunset',
+  twilight: 'Starlit Twilight',
+  alpine: 'Alpine Peaks',
+};
+
+export const LobbyScreen: React.FC<LobbyScreenProps> = ({
+  profile,
+  onProfileUpdate,
+  onOpenLevel,
+}) => {
+  const [activeTab, setActiveTab] = useState<'server' | 'mine'>('server');
+  const [publicLevels, setPublicLevels] = useState<LevelRecord[]>([]);
+  const [myLevels, setMyLevels] = useState<LevelRecord[]>([]);
+  const [roomCounts, setRoomCounts] = useState<Record<string, number>>({});
+  const [totalOnline, setTotalOnline] = useState<number>(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Join by level ID
+  const [joinCode, setJoinCode] = useState('');
+  const [joiningCode, setJoiningCode] = useState(false);
+
+  // Create level modal state
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newTitle, setNewTitle] = useState('Skyline Gravity Run');
+  const [newTheme, setNewTheme] = useState<LevelTheme>('meadow');
+  const [newTemplateId, setNewTemplateId] = useState<string>(LEVEL_TEMPLATES[0].id);
+  const [newIsPublic, setNewIsPublic] = useState(true);
+  const [newAllowCollab, setNewAllowCollab] = useState(true);
+  const [creating, setCreating] = useState(false);
+
+  // Profile modal state
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [editUsername, setEditUsername] = useState(profile.username);
+  const [editColor, setEditColor] = useState(profile.avatarColor);
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const loadLevels = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [pub, mine] = await Promise.all([
+        fetchPublicLevels(),
+        fetchMyLevels(profile.uid),
+      ]);
+      setPublicLevels(pub);
+      setMyLevels(mine);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load levels.');
+    } finally {
+      setLoading(false);
+    }
+
+    // Fetch live WebSocket server population (gracefully skipped on static Vercel deploy)
+    try {
+      const res = await fetch('/api/rooms');
+      if (res.ok) {
+        const json = (await res.json()) as {
+          rooms?: Record<string, number>;
+          totalOnline?: number;
+        };
+        if (json.rooms) setRoomCounts(json.rooms);
+        if (typeof json.totalOnline === 'number') setTotalOnline(json.totalOnline);
+      }
+    } catch {
+      // Running in static serverless mode
+    }
+  }, [profile.uid]);
+
+  useEffect(() => {
+    void loadLevels();
+  }, [loadLevels]);
+
+  const handleCreateLevel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreating(true);
+    setError(null);
+    try {
+      const tpl =
+        LEVEL_TEMPLATES.find((t) => t.id === newTemplateId) ?? LEVEL_TEMPLATES[0];
+      const created = await createNewLevel({
+        owner: profile,
+        title: newTitle,
+        theme: newTheme,
+        isPublic: newIsPublic,
+        allowCollab: newAllowCollab,
+        tiles: tpl.createTiles(),
+      });
+      onProfileUpdate({
+        ...profile,
+        levelsCreated: profile.levelsCreated + 1,
+      });
+      setShowCreateModal(false);
+      onOpenLevel(created, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create level.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleJoinByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = joinCode.trim();
+    if (!cleaned) return;
+    setJoiningCode(true);
+    setError(null);
+    try {
+      const found = await getLevelById(cleaned);
+      if (!found) {
+        setError('No level found with that ID, or it is private.');
+      } else {
+        onOpenLevel(found, false);
+      }
+    } catch {
+      setError('Could not open that level ID.');
+    } finally {
+      setJoiningCode(false);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingProfile(true);
+    try {
+      const updated = await updatePlayerProfile(profile.uid, editUsername, editColor);
+      onProfileUpdate({
+        ...profile,
+        username: updated.username,
+        avatarColor: updated.avatarColor,
+      });
+      setShowProfileModal(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update profile.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleDelete = async (e: React.MouseEvent, levelId: string) => {
+    e.stopPropagation();
+    setDeletingId(levelId);
+    try {
+      await deleteLevelById(levelId);
+      setMyLevels((prev) => prev.filter((l) => l.id !== levelId));
+      setPublicLevels((prev) => prev.filter((l) => l.id !== levelId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete level.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const displayedLevels = activeTab === 'server' ? publicLevels : myLevels;
+
+  return (
+    <div className="w-full h-full flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
+      {/* Clean 3-Zone Top Bar */}
+      <header className="shrink-0 flex items-center justify-between gap-8 px-6 py-4 border-b border-slate-800/90 bg-slate-950">
+        <GraviterraLogo size="sm" />
+
+        <nav className="flex items-center gap-6 text-sm font-medium">
+          <button
+            type="button"
+            onClick={() => setActiveTab('server')}
+            className={`pb-0.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'server'
+                ? 'text-white border-b-2 border-emerald-400'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Server Worlds
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('mine')}
+            className={`pb-0.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'mine'
+                ? 'text-white border-b-2 border-emerald-400'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            My Levels
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setEditUsername(profile.username);
+              setEditColor(profile.avatarColor);
+              setShowProfileModal(true);
+            }}
+            className="flex items-center gap-2 text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span
+              className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/25"
+              style={{ backgroundColor: profile.avatarColor }}
+            />
+            <span>{profile.username}</span>
+          </button>
+        </nav>
+
+        <div className="shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowCreateModal(true)}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Create Level</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Scrollable Content */}
+      <main className="flex-1 overflow-y-auto px-6 py-8">
+        <div className="max-w-6xl mx-auto space-y-8">
+          {/* Sub-header & Room Code Join Bar */}
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-slate-800/80 pb-6">
+            <div className="space-y-1.5">
+              <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
+                {activeTab === 'server' ? 'Shared Server Levels' : 'Your Created Levels'}
+              </h1>
+              <p className="text-sm text-slate-400 flex flex-wrap items-center gap-2">
+                <span>
+                  {activeTab === 'server'
+                    ? 'Jump into any world to playtest or build together in real time.'
+                    : 'Manage, edit, and share your custom gravity-bending courses.'}
+                </span>
+                {totalOnline > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-num text-emerald-400">
+                      {totalOnline} active on server
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <form onSubmit={handleJoinByCode} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value)}
+                  placeholder="Join by Level ID..."
+                  className="w-44 sm:w-52 px-3 py-2 text-sm rounded-lg bg-slate-900 border border-slate-800 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                />
+                <button
+                  type="submit"
+                  disabled={joiningCode || !joinCode.trim()}
+                  className="px-3.5 py-2 text-sm font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {joiningCode ? 'Joining...' : 'Join'}
+                </button>
+              </form>
+              <button
+                type="button"
+                onClick={() => void loadLevels()}
+                title="Refresh levels"
+                className="p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <div className="px-4 py-3 rounded-lg bg-rose-950/70 border border-rose-500/40 text-sm text-rose-200 flex items-center justify-between gap-4">
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-rose-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Level Grid */}
+          {loading ? (
+            <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-400">
+              <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
+              <span className="text-sm">Loading server worlds...</span>
+            </div>
+          ) : displayedLevels.length === 0 ? (
+            <div className="py-16 px-6 rounded-xl bg-slate-900/70 border border-slate-800 text-center space-y-4">
+              <h2 className="font-display text-xl font-bold text-white">
+                {activeTab === 'server'
+                  ? 'Be the first to publish a world on this server'
+                  : 'You have not created a level yet'}
+              </h2>
+              <p className="text-sm text-slate-400 max-w-md mx-auto">
+                Start with the Gravity Meadow Showcase template or a clean collaborative canvas,
+                and invite friends to build and playtest live.
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(true)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-semibold transition-colors cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Create First Level</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {displayedLevels.map((lvl) => {
+                const onlineCount = roomCounts[lvl.id] || 0;
+                const tileCount = Object.keys(lvl.tiles).length;
+                const isOwner = lvl.ownerId === profile.uid;
+                const canEdit = isOwner || (lvl.isPublic && lvl.allowCollab);
+
+                return (
+                  <article
+                    key={lvl.id}
+                    className="group rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-600 overflow-hidden transition-colors flex flex-col"
+                  >
+                    <div
+                      onClick={() => onOpenLevel(lvl, true)}
+                      className="relative cursor-pointer overflow-hidden border-b border-slate-800"
+                    >
+                      <LevelThumbnail tiles={lvl.tiles} theme={lvl.theme} />
+                      <div className="absolute inset-0 bg-slate-950/0 group-hover:bg-slate-950/25 transition-colors flex items-center justify-center">
+                        <span className="opacity-0 group-hover:opacity-100 transition-opacity px-3.5 py-1.5 rounded-lg bg-slate-950/90 text-white text-xs font-semibold flex items-center gap-1.5">
+                          <Play className="w-3.5 h-3.5 fill-current text-emerald-400" />
+                          <span>Enter World</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-4 flex-1 flex flex-col justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <h3 className="font-display text-base font-bold text-white truncate">
+                            {lvl.title}
+                          </h3>
+                          {onlineCount > 0 && (
+                            <span className="text-xs font-mono-num text-emerald-400 shrink-0 flex items-center gap-1">
+                              <Users className="w-3.5 h-3.5" />
+                              {onlineCount}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-num">
+                          <span>By {lvl.ownerName}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{THEME_LABELS[lvl.theme]}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{tileCount} blocks</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{lvl.allowCollab ? 'Collab open' : 'Play only'}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 pt-2 border-t border-slate-800/80">
+                        <button
+                          type="button"
+                          onClick={() => onOpenLevel(lvl, true)}
+                          className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Play</span>
+                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenLevel(lvl, false)}
+                            className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <span>{isOwner ? 'Edit' : 'Co-Build'}</span>
+                          </button>
+                        )}
+                        {isOwner && (
+                          <button
+                            type="button"
+                            onClick={(e) => void handleDelete(e, lvl.id)}
+                            disabled={deletingId === lvl.id}
+                            title="Delete level"
+                            className="p-2 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            {deletingId === lvl.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-4 h-4" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Create Level Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-xl font-bold text-white">Create New Level</h2>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateLevel} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">Level Title</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={60}
+                  value={newTitle}
+                  onChange={(e) => setNewTitle(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">Starting Template</label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {LEVEL_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        setNewTemplateId(tpl.id);
+                        setNewTheme(tpl.theme);
+                      }}
+                      className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
+                        newTemplateId === tpl.id
+                          ? 'bg-slate-800 border-emerald-400 text-white'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="text-sm font-semibold">{tpl.name}</div>
+                      <div className="text-xs text-slate-400 mt-0.5 leading-snug">
+                        {tpl.description}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">World Sky Theme</label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(Object.keys(THEME_LABELS) as LevelTheme[]).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setNewTheme(t)}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                        newTheme === t
+                          ? 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      {THEME_LABELS[t].split(' ')[1] || THEME_LABELS[t]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                <label className="flex-1 flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newIsPublic}
+                    onChange={(e) => setNewIsPublic(e.target.checked)}
+                    className="accent-emerald-400 w-4 h-4"
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-white">Public on Server</div>
+                    <div className="text-[11px] text-slate-400">List in shared lobby</div>
+                  </div>
+                </label>
+
+                <label className="flex-1 flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newAllowCollab}
+                    onChange={(e) => setNewAllowCollab(e.target.checked)}
+                    className="accent-emerald-400 w-4 h-4"
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-white">Collaborative Build</div>
+                    <div className="text-[11px] text-slate-400">Others can place blocks</div>
+                  </div>
+                </label>
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="px-4 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creating}
+                  className="flex items-center gap-2 px-5 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  {creating && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>Create & Open Editor</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Player Profile Modal */}
+      {showProfileModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <User className="w-5 h-5 text-emerald-400" />
+                <h2 className="font-display text-xl font-bold text-white">Player Profile</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowProfileModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveProfile} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">Display Handle</label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={24}
+                  value={editUsername}
+                  onChange={(e) => setEditUsername(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-slate-300">Explorer Tunic Color</label>
+                <div className="flex flex-wrap gap-2.5">
+                  {AVATAR_COLORS.map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      onClick={() => setEditColor(color)}
+                      className={`w-9 h-9 rounded-lg flex items-center justify-center border-2 transition-transform cursor-pointer ${
+                        editColor === color
+                          ? 'border-white scale-110'
+                          : 'border-transparent hover:scale-105'
+                      }`}
+                      style={{ backgroundColor: color }}
+                    >
+                      {editColor === color && <Check className="w-4 h-4 text-slate-950" />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-3 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => void signOut(auth)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium text-rose-300 hover:bg-rose-950/60 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign Out</span>
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowProfileModal(false)}
+                    className="px-4 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingProfile}
+                    className="px-4 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingProfile ? 'Saving...' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "Graviterra",
+  "description": "A 2D multiplayer collaborative platformer and seamless auto-tiling level maker with directional gravity fields and a live pixel shader.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

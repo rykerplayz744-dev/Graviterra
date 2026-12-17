@@ -1,0 +1,1450 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  EditorTool,
+  LEVEL_HEIGHT,
+  LEVEL_WIDTH,
+  LevelRecord,
+  LevelTheme,
+  MAX_TILES_PER_LEVEL,
+  PlayerProfile,
+  PlayMode,
+  RemotePlayer,
+  ShaderMode,
+  TILE_CATALOG,
+  TILE_SIZE,
+  TileCode,
+  TilePatch,
+  parseTileKey,
+  tileKey,
+} from '../types/game';
+import {
+  THEME_PALETTES,
+  drawParallaxBackdrop,
+  drawTile,
+} from '../engine/autotile';
+import {
+  LocalPlayer,
+  Particle,
+  createLocalPlayer,
+  drawCharacter,
+  findSpawnPoint,
+  getTargetAngleForGravity,
+  resetPlayerToStart,
+  spawnParticles,
+  stepPlayerPhysics,
+} from '../engine/physics';
+import { PixelShaderCompositor } from '../engine/pixelShader';
+import { soundFX } from '../engine/sound';
+import {
+  incrementLevelPlays,
+  saveLevelTiles,
+  subscribeToLevelDocument,
+  updateLevelSettings,
+} from '../lib/levelService';
+import { MultiplayerSession, TransportMode } from '../lib/multiplayer';
+import { TileSwatch } from './TileSwatch';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Check,
+  Eraser,
+  Hammer,
+  Play,
+  RotateCcw,
+  Save,
+  Settings,
+  Share2,
+  Sparkles,
+  Undo2,
+  Users,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+
+interface GameWorkspaceProps {
+  initialLevel: LevelRecord;
+  profile: PlayerProfile;
+  startInPlayMode: boolean;
+  onExitLobby: () => void;
+}
+
+interface HudTelemetry {
+  runTime: number;
+  coins: number;
+  totalCoins: number;
+  deaths: number;
+  gravX: number;
+  gravY: number;
+  finished: boolean;
+  finishTime: number;
+}
+
+const EMOTE_OPTIONS = ['Hi!', 'Nice!', 'Test!', 'Here!', 'GG!'];
+const THEME_OPTIONS: Array<{ id: LevelTheme; label: string }> = [
+  { id: 'meadow', label: 'Meadow' },
+  { id: 'sunset', label: 'Sunset' },
+  { id: 'twilight', label: 'Twilight' },
+  { id: 'alpine', label: 'Alpine' },
+];
+
+export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
+  initialLevel,
+  profile,
+  startInPlayMode,
+  onExitLobby,
+}) => {
+  const [levelMeta, setLevelMeta] = useState<LevelRecord>(initialLevel);
+  const isOwner = levelMeta.ownerId === profile.uid;
+  const canEdit = isOwner || (levelMeta.isPublic && levelMeta.allowCollab);
+
+  const [mode, setMode] = useState<PlayMode>(
+    startInPlayMode || !canEdit ? 'play' : 'build'
+  );
+  const [selectedTool, setSelectedTool] = useState<EditorTool>('g');
+  const [paletteTab, setPaletteTab] = useState<'terrain' | 'gravity' | 'interactive'>('terrain');
+  const [shaderMode, setShaderMode] = useState<ShaderMode>('subtle');
+  const [muted, setMuted] = useState<boolean>(soundFX.isMuted());
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving'>('saved');
+  const [transport, setTransport] = useState<TransportMode>('connecting');
+  const [onlinePeers, setOnlinePeers] = useState<RemotePlayer[]>([]);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+
+  // Settings form state
+  const [editTitle, setEditTitle] = useState(initialLevel.title);
+  const [editTheme, setEditTheme] = useState<LevelTheme>(initialLevel.theme);
+  const [editPublic, setEditPublic] = useState(initialLevel.isPublic);
+  const [editCollab, setEditCollab] = useState(initialLevel.allowCollab);
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  const [hud, setHud] = useState<HudTelemetry>({
+    runTime: 0,
+    coins: 0,
+    totalCoins: Object.values(initialLevel.tiles).filter((c) => c === 'c').length,
+    deaths: 0,
+    gravX: 0,
+    gravY: 1,
+    finished: false,
+    finishTime: 0,
+  });
+
+  // Isolated engine refs so React state never disrupts the 60fps canvas simulation
+  const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compositorRef = useRef<PixelShaderCompositor | null>(null);
+
+  const tilesRef = useRef<Record<string, TileCode>>({ ...initialLevel.tiles });
+  const themeRef = useRef<LevelTheme>(initialLevel.theme);
+  const modeRef = useRef<PlayMode>(mode);
+  const selectedToolRef = useRef<EditorTool>(selectedTool);
+  const shaderModeRef = useRef<ShaderMode>(shaderMode);
+  const canEditRef = useRef<boolean>(canEdit);
+
+  const playerRef = useRef<LocalPlayer>(createLocalPlayer(initialLevel.tiles));
+  const remotePlayersRef = useRef<Map<string, RemotePlayer>>(new Map());
+  const remoteVisualsRef = useRef<Map<string, { x: number; y: number; angle: number }>>(new Map());
+  const particlesRef = useRef<Particle[]>([]);
+  const springTimersRef = useRef<Map<string, number>>(new Map());
+  const tilePopTimersRef = useRef<Map<string, number>>(new Map());
+  const undoStackRef = useRef<Array<{ x: number; y: number; prev: TileCode | null }>>([]);
+
+  const cameraRef = useRef({
+    x: Math.max(0, findSpawnPoint(initialLevel.tiles).x - 360),
+    y: Math.max(0, findSpawnPoint(initialLevel.tiles).y - 260),
+    shake: 0,
+  });
+
+  const hoverTileRef = useRef<{ x: number; y: number } | null>(null);
+  const pointerStateRef = useRef<{
+    painting: boolean;
+    erasing: boolean;
+    panning: boolean;
+    lastMouseX: number;
+    lastMouseY: number;
+    lastPaintedKey: string | null;
+  }>({
+    painting: false,
+    erasing: false,
+    panning: false,
+    lastMouseX: 0,
+    lastMouseY: 0,
+    lastPaintedKey: null,
+  });
+
+  const keysHeldRef = useRef<Set<string>>(new Set());
+  const jumpJustPressedRef = useRef<boolean>(false);
+  const localEmoteRef = useRef<{ text: string; until: number } | null>(null);
+
+  const mpSessionRef = useRef<MultiplayerSession | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const localDirtyRef = useRef<boolean>(false);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  // Sync refs with UI state
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+  useEffect(() => {
+    selectedToolRef.current = selectedTool;
+  }, [selectedTool]);
+  useEffect(() => {
+    shaderModeRef.current = shaderMode;
+  }, [shaderMode]);
+  useEffect(() => {
+    canEditRef.current = canEdit;
+  }, [canEdit]);
+  useEffect(() => {
+    themeRef.current = levelMeta.theme;
+  }, [levelMeta.theme]);
+
+  const showNotice = useCallback((text: string) => {
+    setBannerNotice(text);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setBannerNotice(null);
+    }, 2800);
+  }, []);
+
+  const persistTilesNow = useCallback(async () => {
+    if (!canEditRef.current) return;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    setSaveStatus('saving');
+    try {
+      await saveLevelTiles(initialLevel.id, tilesRef.current);
+      localDirtyRef.current = false;
+      setSaveStatus('saved');
+    } catch {
+      setSaveStatus('dirty');
+      showNotice('Could not save changes to server.');
+    }
+  }, [initialLevel.id, showNotice]);
+
+  const scheduleAutoSave = useCallback(() => {
+    if (!canEditRef.current) return;
+    localDirtyRef.current = true;
+    setSaveStatus('dirty');
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      void persistTilesNow();
+    }, 1500);
+  }, [persistTilesNow]);
+
+  const applyTileChange = useCallback(
+    (tx: number, ty: number, nextCode: TileCode | null, broadcast: boolean) => {
+      if (tx < 0 || tx >= LEVEL_WIDTH || ty < 0 || ty >= LEVEL_HEIGHT) return;
+      const key = tileKey(tx, ty);
+      const current = tilesRef.current[key] ?? null;
+      if (current === nextCode) return;
+
+      if (nextCode !== null && current === null && Object.keys(tilesRef.current).length >= MAX_TILES_PER_LEVEL) {
+        if (broadcast) showNotice(`Block limit reached (${MAX_TILES_PER_LEVEL}).`);
+        return;
+      }
+
+      // Keep spawn & goal unique when placing a new one
+      if (nextCode === 'st' || nextCode === 'go') {
+        for (const [k, v] of Object.entries(tilesRef.current)) {
+          if (v === nextCode && k !== key) {
+            delete tilesRef.current[k];
+            const oldPos = parseTileKey(k);
+            if (oldPos && broadcast) {
+              mpSessionRef.current?.sendTilePatch(oldPos.x, oldPos.y, null);
+            }
+          }
+        }
+      }
+
+      if (broadcast) {
+        undoStackRef.current.push({ x: tx, y: ty, prev: current });
+        if (undoStackRef.current.length > 100) undoStackRef.current.shift();
+      }
+
+      if (nextCode === null) {
+        delete tilesRef.current[key];
+        if (broadcast) soundFX.playEraseTile();
+        spawnParticles(
+          particlesRef.current,
+          tx * TILE_SIZE + 16,
+          ty * TILE_SIZE + 16,
+          6,
+          '#94a3b8',
+          85,
+          2.6
+        );
+      } else {
+        tilesRef.current[key] = nextCode;
+        tilePopTimersRef.current.set(key, 1.0);
+        if (broadcast) soundFX.playPlaceTile(nextCode);
+        spawnParticles(
+          particlesRef.current,
+          tx * TILE_SIZE + 16,
+          ty * TILE_SIZE + 16,
+          6,
+          '#e2e8f0',
+          75,
+          2.6
+        );
+      }
+
+      if (broadcast) {
+        mpSessionRef.current?.sendTilePatch(tx, ty, nextCode);
+        scheduleAutoSave();
+      }
+    },
+    [scheduleAutoSave, showNotice]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (!canEditRef.current || modeRef.current !== 'build') return;
+    const last = undoStackRef.current.pop();
+    if (!last) return;
+    const key = tileKey(last.x, last.y);
+    if (last.prev === null) {
+      delete tilesRef.current[key];
+      soundFX.playEraseTile();
+    } else {
+      tilesRef.current[key] = last.prev;
+      tilePopTimersRef.current.set(key, 1.0);
+      soundFX.playPlaceTile(last.prev);
+    }
+    mpSessionRef.current?.sendTilePatch(last.x, last.y, last.prev);
+    scheduleAutoSave();
+  }, [scheduleAutoSave]);
+
+  const switchMode = useCallback((nextMode: PlayMode) => {
+    if (nextMode === 'build' && !canEditRef.current) return;
+    modeRef.current = nextMode;
+    setMode(nextMode);
+    if (nextMode === 'play') {
+      resetPlayerToStart(playerRef.current, tilesRef.current);
+      setHud((prev) => ({
+        ...prev,
+        runTime: 0,
+        coins: 0,
+        totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+        deaths: 0,
+        gravX: 0,
+        gravY: 1,
+        finished: false,
+        finishTime: 0,
+      }));
+    }
+  }, []);
+
+  const handleSyncPlaytestAll = useCallback(() => {
+    mpSessionRef.current?.sendSyncPlaytest();
+    switchMode('play');
+    showNotice('Started collaborative playtest with everyone in the room!');
+  }, [showNotice, switchMode]);
+
+  const handleRestartRun = useCallback(() => {
+    resetPlayerToStart(playerRef.current, tilesRef.current);
+    setHud((prev) => ({
+      ...prev,
+      runTime: 0,
+      coins: 0,
+      totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+      deaths: 0,
+      gravX: 0,
+      gravY: 1,
+      finished: false,
+      finishTime: 0,
+    }));
+  }, []);
+
+  const handleSendEmote = useCallback((emote: string) => {
+    localEmoteRef.current = { text: emote, until: Date.now() + 2600 };
+    mpSessionRef.current?.sendEmote(emote);
+  }, []);
+
+  const handleShareLink = useCallback(async () => {
+    const url = `${window.location.origin}${window.location.pathname}?level=${levelMeta.id}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      showNotice(`Share Level ID: ${levelMeta.id}`);
+    }
+  }, [levelMeta.id, showNotice]);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isOwner) return;
+    setSavingSettings(true);
+    try {
+      await updateLevelSettings(levelMeta.id, {
+        title: editTitle,
+        theme: editTheme,
+        isPublic: editPublic,
+        allowCollab: editCollab,
+      });
+      setLevelMeta((prev) => ({
+        ...prev,
+        title: editTitle.trim() || prev.title,
+        theme: editTheme,
+        isPublic: editPublic,
+        allowCollab: editCollab,
+      }));
+      setShowSettingsModal(false);
+      showNotice('Level settings updated.');
+    } catch {
+      showNotice('Could not update level settings.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  // Increment play count once on entry if public
+  useEffect(() => {
+    if (initialLevel.isPublic) {
+      void incrementLevelPlays(initialLevel.id);
+    }
+  }, [initialLevel.id, initialLevel.isPublic]);
+
+  // Real-time Firestore level document subscription (keeps metadata & Vercel fallback tile edits synced)
+  useEffect(() => {
+    const unsub = subscribeToLevelDocument(
+      initialLevel.id,
+      (updated) => {
+        setLevelMeta(updated);
+        // Apply Firestore tile snapshot when we don't have unsaved local strokes pending
+        if (!localDirtyRef.current) {
+          tilesRef.current = { ...updated.tiles };
+        }
+      },
+      () => {
+        // Non-fatal snapshot error
+      }
+    );
+    return unsub;
+  }, [initialLevel.id]);
+
+  // Connect real-time One-Server Multiplayer Session
+  useEffect(() => {
+    const session = new MultiplayerSession(initialLevel.id, profile, {
+      onPlayersChange: (playersMap) => {
+        remotePlayersRef.current = playersMap;
+        setOnlinePeers(Array.from(playersMap.values()));
+      },
+      onTilePatch: (patch: TilePatch) => {
+        applyTileChange(patch.x, patch.y, patch.code, false);
+      },
+      onSyncPlaytest: (byName) => {
+        switchMode('play');
+        showNotice(`${byName} started a collaborative playtest!`);
+      },
+      onTransportChange: (nextTransport) => {
+        setTransport(nextTransport);
+      },
+    });
+    mpSessionRef.current = session;
+
+    return () => {
+      if (localDirtyRef.current && canEditRef.current) {
+        void saveLevelTiles(initialLevel.id, tilesRef.current);
+      }
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      session.dispose();
+      mpSessionRef.current = null;
+    };
+  }, [applyTileChange, initialLevel.id, profile, showNotice, switchMode]);
+
+  // Keyboard bindings with clean separation of held vs edge-triggered inputs
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+
+      const key = e.key.toLowerCase();
+
+      if (key === 'tab') {
+        e.preventDefault();
+        if (canEditRef.current) {
+          switchMode(modeRef.current === 'build' ? 'play' : 'build');
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && key === 'z') {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && key === 's') {
+        e.preventDefault();
+        void persistTilesNow();
+        return;
+      }
+
+      if (key === 'r' && modeRef.current === 'play') {
+        e.preventDefault();
+        handleRestartRun();
+        return;
+      }
+
+      if (modeRef.current === 'build') {
+        if (key === 'e') {
+          setSelectedTool('erase');
+          return;
+        }
+        const num = Number(key);
+        if (num >= 1 && num <= 9 && TILE_CATALOG[num - 1]) {
+          setSelectedTool(TILE_CATALOG[num - 1].code);
+          return;
+        }
+      }
+
+      if (
+        (key === ' ' || key === 'w' || key === 'arrowup' || key === 's' || key === 'arrowdown') &&
+        modeRef.current === 'play'
+      ) {
+        const isJumpKey =
+          key === ' ' ||
+          (playerRef.current.gravY === 1 && (key === 'w' || key === 'arrowup')) ||
+          (playerRef.current.gravY === -1 && (key === 's' || key === 'arrowdown' || key === 'w' || key === 'arrowup'));
+        if (isJumpKey && !keysHeldRef.current.has(key)) {
+          jumpJustPressedRef.current = true;
+        }
+        if (key === ' ') e.preventDefault();
+      }
+
+      keysHeldRef.current.add(key);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysHeldRef.current.delete(e.key.toLowerCase());
+    };
+
+    const onBlur = () => {
+      keysHeldRef.current.clear();
+      pointerStateRef.current.painting = false;
+      pointerStateRef.current.erasing = false;
+      pointerStateRef.current.panning = false;
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [handleRestartRun, handleUndo, persistTilesNow, switchMode]);
+
+  // Isolated 60fps Game Loop + Offscreen Smooth Renderer + WebGL Pixel Shader Compositor
+  useEffect(() => {
+    const displayCanvas = displayCanvasRef.current;
+    if (!displayCanvas) return;
+
+    const offscreen = document.createElement('canvas');
+    offscreenCanvasRef.current = offscreen;
+    const offCtx = offscreen.getContext('2d');
+    if (!offCtx) return;
+
+    const compositor = new PixelShaderCompositor(displayCanvas);
+    compositorRef.current = compositor;
+
+    const resize = () => {
+      const parent = displayCanvas.parentElement;
+      if (!parent) return;
+      const w = Math.max(320, parent.clientWidth);
+      const h = Math.max(240, parent.clientHeight);
+      if (displayCanvas.width !== w || displayCanvas.height !== h) {
+        displayCanvas.width = w;
+        displayCanvas.height = h;
+        offscreen.width = w;
+        offscreen.height = h;
+      }
+    };
+    resize();
+    window.addEventListener('resize', resize);
+
+    let rafId = 0;
+    let lastTime = performance.now();
+    let elapsedTime = 0;
+    let lastHudSync = 0;
+
+    const tick = (now: number) => {
+      const rawDt = (now - lastTime) / 1000;
+      lastTime = now;
+      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+      elapsedTime += dt;
+
+      const w = offscreen.width;
+      const h = offscreen.height;
+      const worldW = LEVEL_WIDTH * TILE_SIZE;
+      const worldH = LEVEL_HEIGHT * TILE_SIZE;
+      const cam = cameraRef.current;
+      const player = playerRef.current;
+      const held = keysHeldRef.current;
+
+      // Update tile pop animations
+      for (const [k, v] of tilePopTimersRef.current) {
+        const next = v - dt * 5.2;
+        if (next <= 0) tilePopTimersRef.current.delete(k);
+        else tilePopTimersRef.current.set(k, next);
+      }
+
+      if (modeRef.current === 'play') {
+        const input = {
+          left: held.has('a') || held.has('arrowleft'),
+          right: held.has('d') || held.has('arrowright'),
+          up: held.has('w') || held.has('arrowup'),
+          down: held.has('s') || held.has('arrowdown'),
+          jumpHeld:
+            held.has(' ') ||
+            (player.gravY === 1 && (held.has('w') || held.has('arrowup'))) ||
+            (player.gravY === -1 && (held.has('s') || held.has('arrowdown') || held.has('w') || held.has('arrowup'))),
+          jumpJustPressed: jumpJustPressedRef.current,
+        };
+        jumpJustPressedRef.current = false;
+
+        const simEvents = stepPlayerPhysics(
+          player,
+          tilesRef.current,
+          input,
+          dt,
+          particlesRef.current,
+          springTimersRef.current
+        );
+        if (simEvents.shakeIntensity > cam.shake) {
+          cam.shake = simEvents.shakeIntensity;
+        }
+
+        // Smooth predictive camera tracking
+        const lookAheadX = player.vx * 0.18;
+        const lookAheadY = player.vy * 0.1;
+        const targetCamX = Math.max(0, Math.min(worldW - w, player.x + lookAheadX - w * 0.5));
+        const targetCamY = Math.max(0, Math.min(worldH - h, player.y + lookAheadY - h * 0.5));
+        cam.x += (targetCamX - cam.x) * Math.min(1, dt * 7.5);
+        cam.y += (targetCamY - cam.y) * Math.min(1, dt * 7.5);
+
+        if (now - lastHudSync > 80 || simEvents.goalJustReached) {
+          lastHudSync = now;
+          setHud({
+            runTime: player.runTime,
+            coins: player.coinsCount,
+            totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+            deaths: player.deaths,
+            gravX: player.gravX,
+            gravY: player.gravY,
+            finished: player.finished,
+            finishTime: player.finishTime,
+          });
+        }
+      } else {
+        // Build Mode: smooth camera panning with WASD / Arrow keys
+        jumpJustPressedRef.current = false;
+        const panSpeed = 460;
+        if (held.has('a') || held.has('arrowleft')) cam.x -= panSpeed * dt;
+        if (held.has('d') || held.has('arrowright')) cam.x += panSpeed * dt;
+        if (held.has('w') || held.has('arrowup')) cam.y -= panSpeed * dt;
+        if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
+        cam.x = Math.max(-64, Math.min(Math.max(0, worldW - w + 64), cam.x));
+        cam.y = Math.max(-64, Math.min(Math.max(0, worldH - h + 64), cam.y));
+
+        // Update particles in build mode too
+        for (let i = particlesRef.current.length - 1; i >= 0; i--) {
+          const p = particlesRef.current[i];
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vx *= 0.92;
+          p.vy *= 0.92;
+          p.life -= dt;
+          if (p.life <= 0) particlesRef.current.splice(i, 1);
+        }
+      }
+
+      // Camera shake decay
+      cam.shake = Math.max(0, cam.shake - dt * 24);
+      const shakeX = cam.shake > 0 ? (Math.random() - 0.5) * cam.shake * 2 : 0;
+      const shakeY = cam.shake > 0 ? (Math.random() - 0.5) * cam.shake * 2 : 0;
+
+      // Broadcast local player & cursor state to multiplayer peers
+      mpSessionRef.current?.sendPlayerState({
+        mode: modeRef.current,
+        x: player.x,
+        y: player.y,
+        vx: player.vx,
+        vy: player.vy,
+        gravX: player.gravX,
+        gravY: player.gravY,
+        facing: player.facing,
+        grounded: player.grounded,
+        animState: player.animState,
+        cursorTileX: modeRef.current === 'build' ? hoverTileRef.current?.x ?? null : null,
+        cursorTileY: modeRef.current === 'build' ? hoverTileRef.current?.y ?? null : null,
+        selectedTile: selectedToolRef.current,
+      });
+
+      // === RENDER SMOOTH 2D WORLD TO OFFSCREEN BUFFER ===
+      drawParallaxBackdrop(offCtx, w, h, cam.x, cam.y, themeRef.current, elapsedTime);
+
+      offCtx.save();
+      offCtx.translate(-Math.round(cam.x + shakeX), -Math.round(cam.y + shakeY));
+
+      // World boundary & subtle editor grid in Build Mode
+      if (modeRef.current === 'build') {
+        const pal = THEME_PALETTES[themeRef.current];
+        offCtx.strokeStyle = pal.gridColor;
+        offCtx.lineWidth = 1;
+        const startCol = Math.max(0, Math.floor(cam.x / TILE_SIZE));
+        const endCol = Math.min(LEVEL_WIDTH, Math.ceil((cam.x + w) / TILE_SIZE));
+        const startRow = Math.max(0, Math.floor(cam.y / TILE_SIZE));
+        const endRow = Math.min(LEVEL_HEIGHT, Math.ceil((cam.y + h) / TILE_SIZE));
+
+        offCtx.beginPath();
+        for (let c = startCol; c <= endCol; c++) {
+          offCtx.moveTo(c * TILE_SIZE + 0.5, startRow * TILE_SIZE);
+          offCtx.lineTo(c * TILE_SIZE + 0.5, endRow * TILE_SIZE);
+        }
+        for (let r = startRow; r <= endRow; r++) {
+          offCtx.moveTo(startCol * TILE_SIZE, r * TILE_SIZE + 0.5);
+          offCtx.lineTo(endCol * TILE_SIZE, r * TILE_SIZE + 0.5);
+        }
+        offCtx.stroke();
+
+        // Crisp world border outline
+        offCtx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        offCtx.lineWidth = 2;
+        offCtx.strokeRect(0, 0, worldW, worldH);
+      }
+
+      // Draw visible tiles with seamless 8-neighbor auto-tiling
+      const minVisX = Math.max(0, Math.floor(cam.x / TILE_SIZE) - 1);
+      const maxVisX = Math.min(LEVEL_WIDTH - 1, Math.ceil((cam.x + w) / TILE_SIZE) + 1);
+      const minVisY = Math.max(0, Math.floor(cam.y / TILE_SIZE) - 1);
+      const maxVisY = Math.min(LEVEL_HEIGHT - 1, Math.ceil((cam.y + h) / TILE_SIZE) + 1);
+
+      const tileRenderOpts = {
+        collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
+        activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
+        springTimers: springTimersRef.current,
+      };
+
+      for (let ty = minVisY; ty <= maxVisY; ty++) {
+        for (let tx = minVisX; tx <= maxVisX; tx++) {
+          const key = tileKey(tx, ty);
+          const code = tilesRef.current[key];
+          if (!code) continue;
+
+          const pop = tilePopTimersRef.current.get(key);
+          if (pop && pop > 0) {
+            const scale = 1 + Math.sin(pop * Math.PI) * 0.16;
+            const cx = tx * TILE_SIZE + TILE_SIZE * 0.5;
+            const cy = ty * TILE_SIZE + TILE_SIZE * 0.5;
+            offCtx.save();
+            offCtx.translate(cx, cy);
+            offCtx.scale(scale, scale);
+            offCtx.translate(-cx, -cy);
+            drawTile(offCtx, tilesRef.current, tx, ty, code, elapsedTime, tileRenderOpts);
+            offCtx.restore();
+          } else {
+            drawTile(offCtx, tilesRef.current, tx, ty, code, elapsedTime, tileRenderOpts);
+          }
+        }
+      }
+
+      // Render Remote Players (both active runners AND live builder cursors!)
+      const nowMs = Date.now();
+      for (const [uid, peer] of remotePlayersRef.current) {
+        // Interpolate remote player position smoothly
+        let vis = remoteVisualsRef.current.get(uid);
+        if (!vis) {
+          vis = {
+            x: peer.x,
+            y: peer.y,
+            angle: getTargetAngleForGravity(peer.gravX, peer.gravY),
+          };
+          remoteVisualsRef.current.set(uid, vis);
+        } else {
+          vis.x += (peer.x - vis.x) * Math.min(1, dt * 14);
+          vis.y += (peer.y - vis.y) * Math.min(1, dt * 14);
+          const targetA = getTargetAngleForGravity(peer.gravX, peer.gravY);
+          vis.angle += (targetA - vis.angle) * Math.min(1, dt * 14);
+        }
+
+        const activeEmote = peer.emote && peer.emoteUntil && peer.emoteUntil > nowMs ? peer.emote : null;
+
+        if (peer.mode === 'play') {
+          drawCharacter(offCtx, {
+            x: vis.x,
+            y: vis.y,
+            angle: vis.angle,
+            facing: peer.facing,
+            color: peer.avatarColor,
+            animState: peer.animState,
+            runCycle: elapsedTime * 11,
+            username: peer.username,
+            emote: activeEmote,
+            time: elapsedTime,
+          });
+        } else if (peer.cursorTileX !== null && peer.cursorTileY !== null) {
+          const rx = peer.cursorTileX * TILE_SIZE;
+          const ry = peer.cursorTileY * TILE_SIZE;
+          offCtx.save();
+          offCtx.strokeStyle = peer.avatarColor;
+          offCtx.lineWidth = 2.5;
+          offCtx.strokeRect(rx + 1, ry + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+          offCtx.fillStyle = peer.avatarColor;
+          offCtx.globalAlpha = 0.18;
+          offCtx.fillRect(rx, ry, TILE_SIZE, TILE_SIZE);
+          offCtx.globalAlpha = 1;
+
+          offCtx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
+          const tw = offCtx.measureText(peer.username).width;
+          offCtx.fillStyle = peer.avatarColor;
+          offCtx.beginPath();
+          offCtx.roundRect(rx, ry - 18, tw + 10, 15, 4);
+          offCtx.fill();
+          offCtx.fillStyle = '#0f172a';
+          offCtx.fillText(peer.username, rx + 5, ry - 7);
+          offCtx.restore();
+        }
+      }
+
+      // Draw local hover preview in Build Mode
+      if (modeRef.current === 'build' && canEditRef.current && hoverTileRef.current) {
+        const hx = hoverTileRef.current.x;
+        const hy = hoverTileRef.current.y;
+        const px = hx * TILE_SIZE;
+        const py = hy * TILE_SIZE;
+        offCtx.save();
+        if (selectedToolRef.current !== 'erase') {
+          offCtx.globalAlpha = 0.52;
+          drawTile(offCtx, tilesRef.current, hx, hy, selectedToolRef.current, elapsedTime);
+          offCtx.globalAlpha = 1;
+          offCtx.strokeStyle = '#34d399';
+        } else {
+          offCtx.fillStyle = 'rgba(244, 63, 94, 0.25)';
+          offCtx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+          offCtx.strokeStyle = '#fb7185';
+        }
+        offCtx.lineWidth = 2;
+        offCtx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+        offCtx.restore();
+      }
+
+      // Draw Local Player Character in Play Mode
+      if (modeRef.current === 'play') {
+        const myEmote =
+          localEmoteRef.current && localEmoteRef.current.until > nowMs
+            ? localEmoteRef.current.text
+            : null;
+        drawCharacter(offCtx, {
+          x: player.x,
+          y: player.y,
+          angle: player.visualAngle,
+          facing: player.facing,
+          color: profile.avatarColor,
+          animState: player.animState,
+          runCycle: player.runCycle,
+          squashX: player.squashX,
+          squashY: player.squashY,
+          hurtFlash: player.hurtFlashTimer > 0,
+          scarfTrail: player.scarfTrail,
+          username: profile.username,
+          emote: myEmote,
+          time: elapsedTime,
+        });
+      }
+
+      // Draw pooled particles
+      for (const p of particlesRef.current) {
+        const alpha = Math.max(0, p.life / p.maxLife);
+        offCtx.save();
+        offCtx.globalAlpha = alpha;
+        offCtx.fillStyle = p.color;
+        offCtx.beginPath();
+        offCtx.arc(p.x, p.y, p.size * (0.45 + alpha * 0.55), 0, Math.PI * 2);
+        offCtx.fill();
+        offCtx.restore();
+      }
+
+      offCtx.restore();
+
+      // === APPLY LIVE PIXEL SHADER OVERLAY TO DISPLAY CANVAS ===
+      compositor.present(offscreen, shaderModeRef.current);
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', resize);
+      compositor.dispose();
+    };
+  }, [profile.avatarColor, profile.username]);
+
+  // Canvas pointer interaction for Build Mode painting, erasing & panning
+  const getTileFromEvent = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = displayCanvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const wx = sx + cameraRef.current.x;
+    const wy = sy + cameraRef.current.y;
+    const tx = Math.floor(wx / TILE_SIZE);
+    const ty = Math.floor(wy / TILE_SIZE);
+    if (tx < 0 || tx >= LEVEL_WIDTH || ty < 0 || ty >= LEVEL_HEIGHT) return null;
+    return { x: tx, y: ty };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (modeRef.current !== 'build') return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    const ps = pointerStateRef.current;
+    ps.lastMouseX = e.clientX;
+    ps.lastMouseY = e.clientY;
+    ps.lastPaintedKey = null;
+
+    if (e.button === 1 || e.shiftKey) {
+      ps.panning = true;
+      return;
+    }
+
+    if (!canEditRef.current) return;
+    const tile = getTileFromEvent(e);
+    if (!tile) return;
+
+    if (e.button === 2 || selectedToolRef.current === 'erase') {
+      ps.erasing = true;
+      ps.lastPaintedKey = tileKey(tile.x, tile.y);
+      applyTileChange(tile.x, tile.y, null, true);
+    } else if (e.button === 0) {
+      ps.painting = true;
+      ps.lastPaintedKey = tileKey(tile.x, tile.y);
+      applyTileChange(tile.x, tile.y, selectedToolRef.current, true);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const ps = pointerStateRef.current;
+    const tile = getTileFromEvent(e);
+    hoverTileRef.current = tile;
+
+    if (ps.panning) {
+      const dx = e.clientX - ps.lastMouseX;
+      const dy = e.clientY - ps.lastMouseY;
+      ps.lastMouseX = e.clientX;
+      ps.lastMouseY = e.clientY;
+      cameraRef.current.x -= dx;
+      cameraRef.current.y -= dy;
+      return;
+    }
+
+    if (modeRef.current !== 'build' || !canEditRef.current || !tile) return;
+    const key = tileKey(tile.x, tile.y);
+    if (key === ps.lastPaintedKey) return;
+
+    if (ps.erasing) {
+      ps.lastPaintedKey = key;
+      applyTileChange(tile.x, tile.y, null, true);
+    } else if (ps.painting && selectedToolRef.current !== 'erase') {
+      ps.lastPaintedKey = key;
+      applyTileChange(tile.x, tile.y, selectedToolRef.current, true);
+    }
+  };
+
+  const handlePointerUp = () => {
+    const ps = pointerStateRef.current;
+    ps.painting = false;
+    ps.erasing = false;
+    ps.panning = false;
+    ps.lastPaintedKey = null;
+  };
+
+  const cycleShaderMode = () => {
+    setShaderMode((prev) =>
+      prev === 'subtle' ? 'crisp' : prev === 'crisp' ? 'off' : 'subtle'
+    );
+  };
+
+  const handleToggleMute = () => {
+    setMuted(soundFX.toggleMute());
+  };
+
+  const filteredPalette = TILE_CATALOG.filter((t) => t.category === paletteTab);
+  const shaderLabel =
+    shaderMode === 'subtle' ? 'Pixel: Subtle' : shaderMode === 'crisp' ? 'Pixel: Crisp' : 'Pixel: Off';
+
+  const gravityLabel =
+    hud.gravY === 1 ? 'Down' : hud.gravY === -1 ? 'Up' : hud.gravX === -1 ? 'Left' : 'Right';
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-slate-950 select-none">
+      {/* Full-Viewport Isolated WebGL Pixel-Shaded Gameplay & Editor Canvas */}
+      <canvas
+        ref={displayCanvasRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onPointerLeave={() => {
+          hoverTileRef.current = null;
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`block w-full h-full ${
+          mode === 'build' ? 'cursor-crosshair' : 'cursor-default'
+        }`}
+      />
+
+      {/* Low-Occlusion Perimeter HUD Overlay (pointer-events-none wrapper, ZERO backdrop-filter!) */}
+      <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-3 sm:p-4">
+        {/* TOP PERIMETER BAR */}
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          {/* Top-Left: Navigation, Level Name & Collaborator Count */}
+          <div className="pointer-events-auto flex items-center gap-2 bg-slate-950/92 border border-slate-800 rounded-xl px-2.5 py-1.5 shadow-lg">
+            <button
+              type="button"
+              onClick={onExitLobby}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Lobby</span>
+            </button>
+            <div className="h-4 w-px bg-slate-800" />
+            <div className="px-1.5">
+              <div className="font-display text-sm font-bold text-white leading-tight max-w-[180px] sm:max-w-[240px] truncate">
+                {levelMeta.title}
+              </div>
+              <div className="text-[11px] text-slate-400 font-mono-num flex items-center gap-1.5">
+                <Users className="w-3 h-3 text-emerald-400" />
+                <span>{onlinePeers.length + 1} in room</span>
+                <span aria-hidden="true">·</span>
+                <span>{transport === 'websocket' ? 'Live Server' : 'Cloud Sync'}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleShareLink()}
+              title="Copy level invite link"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 transition-colors cursor-pointer"
+            >
+              {copiedLink ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Invite</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Top-Center: Build / Play Switch & Collaborative Test Trigger */}
+          <div className="pointer-events-auto flex items-center gap-2 bg-slate-950/92 border border-slate-800 rounded-xl p-1.5 shadow-lg">
+            {canEdit && (
+              <div className="flex items-center bg-slate-900 rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => switchMode('build')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    mode === 'build'
+                      ? 'bg-emerald-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Hammer className="w-3.5 h-3.5" />
+                  <span>Build</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode('play')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    mode === 'play'
+                      ? 'bg-emerald-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Play</span>
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleSyncPlaytestAll}
+              title="Launch collaborative playtest for everyone in this level"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Test Together</span>
+            </button>
+
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => void persistTilesNow()}
+                disabled={saveStatus === 'saving'}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5 text-emerald-400" />
+                <span>
+                  {saveStatus === 'saving'
+                    ? 'Saving...'
+                    : saveStatus === 'dirty'
+                    ? 'Save'
+                    : 'Saved'}
+                </span>
+              </button>
+            )}
+          </div>
+
+          {/* Top-Right: Play Telemetry OR Utility Controls */}
+          <div className="pointer-events-auto flex items-center gap-2 bg-slate-950/92 border border-slate-800 rounded-xl px-2.5 py-1.5 shadow-lg">
+            {mode === 'play' && (
+              <>
+                <div className="flex items-center gap-3 px-2 text-xs font-mono-num">
+                  <span className="text-slate-200 font-semibold">
+                    {hud.runTime.toFixed(1)}s
+                  </span>
+                  <span className="text-amber-300 font-semibold">
+                    {hud.coins}/{hud.totalCoins} coins
+                  </span>
+                  <span className="flex items-center gap-1 text-cyan-300 font-semibold">
+                    {hud.gravY === 1 && <ArrowDown className="w-3.5 h-3.5" />}
+                    {hud.gravY === -1 && <ArrowUp className="w-3.5 h-3.5" />}
+                    {hud.gravX === -1 && <ArrowLeft className="w-3.5 h-3.5" />}
+                    {hud.gravX === 1 && <ArrowRight className="w-3.5 h-3.5" />}
+                    <span>{gravityLabel}</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRestartRun}
+                  title="Restart run (R)"
+                  className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+                <div className="h-4 w-px bg-slate-800" />
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={cycleShaderMode}
+              title="Toggle pixel shader intensity"
+              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-mono-num text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {shaderLabel}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              title={muted ? 'Unmute sound' : 'Mute sound'}
+              className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              {muted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+
+            {isOwner && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditTitle(levelMeta.title);
+                  setEditTheme(levelMeta.theme);
+                  setEditPublic(levelMeta.isPublic);
+                  setEditCollab(levelMeta.allowCollab);
+                  setShowSettingsModal(true);
+                }}
+                title="Level settings"
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Transient Room Notice */}
+        {bannerNotice && (
+          <div className="self-center mt-2 px-4 py-2 rounded-lg bg-slate-950/95 border border-emerald-400/40 text-xs font-medium text-emerald-200 shadow-lg">
+            {bannerNotice}
+          </div>
+        )}
+
+        {/* BOTTOM DOCK: Editor Block Palette (Build) OR Quick Emotes & Hints (Play) */}
+        <div className="mt-auto flex items-end justify-center">
+          {mode === 'build' && canEdit ? (
+            <div className="pointer-events-auto max-w-full bg-slate-950/95 border border-slate-800 rounded-2xl p-2 shadow-2xl flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-4 px-1">
+                <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg">
+                  {(['terrain', 'gravity', 'interactive'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setPaletteTab(cat)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
+                        paletteTab === cat
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {cat === 'gravity' ? 'Gravity Fields' : cat}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="hidden md:flex items-center gap-2 text-[11px] text-slate-400 font-mono-num">
+                  <span>Drag Paint</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Right-Click Erase</span>
+                  <span aria-hidden="true">·</span>
+                  <span>WASD Pan</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Tab Play</span>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={handleUndo}
+                    title="Undo (Ctrl+Z)"
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span>Undo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTool('erase')}
+                    title="Eraser (E)"
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      selectedTool === 'erase'
+                        ? 'bg-rose-500 text-white'
+                        : 'bg-slate-900 hover:bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                    <span>Erase</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {filteredPalette.map((item) => {
+                  const active = selectedTool === item.code;
+                  return (
+                    <button
+                      key={item.code}
+                      type="button"
+                      onClick={() => setSelectedTool(item.code)}
+                      title={item.description}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border transition-all shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-slate-800 border-emerald-400 text-white'
+                          : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                      }`}
+                    >
+                      <TileSwatch code={item.code} size={24} />
+                      <span className="text-xs font-semibold whitespace-nowrap">
+                        {item.shortLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="pointer-events-auto flex items-center gap-3 bg-slate-950/90 border border-slate-800 rounded-xl px-3 py-1.5 shadow-lg">
+              <span className="hidden sm:inline text-[11px] text-slate-400 font-mono-num">
+                WASD Move · Space Jump · R Restart{canEdit ? ' · Tab Build' : ''}
+              </span>
+              <div className="hidden sm:block h-3.5 w-px bg-slate-800" />
+              <div className="flex items-center gap-1">
+                {EMOTE_OPTIONS.map((em) => (
+                  <button
+                    key={em}
+                    type="button"
+                    onClick={() => handleSendEmote(em)}
+                    className="px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-[11px] font-semibold text-slate-200 transition-colors cursor-pointer"
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Playtest Course Clear Modal */}
+      {mode === 'play' && hud.finished && (
+        <div className="fixed inset-0 z-40 bg-slate-950/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-emerald-400/50 p-6 text-center space-y-5 shadow-2xl">
+            <div className="space-y-1">
+              <h2 className="font-display text-2xl font-extrabold text-white">Course Cleared</h2>
+              <p className="text-xs text-slate-400">{levelMeta.title}</p>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 py-3 border-y border-slate-800 font-mono-num">
+              <div>
+                <div className="text-[11px] text-slate-400">Time</div>
+                <div className="text-lg font-bold text-emerald-400">
+                  {hud.finishTime.toFixed(2)}s
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">Coins</div>
+                <div className="text-lg font-bold text-amber-300">
+                  {hud.coins}/{hud.totalCoins}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">Falls</div>
+                <div className="text-lg font-bold text-slate-200">{hud.deaths}</div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleRestartRun}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-bold transition-colors cursor-pointer"
+              >
+                Play Again
+              </button>
+              {canEdit ? (
+                <button
+                  type="button"
+                  onClick={() => switchMode('build')}
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  Edit Level
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onExitLobby}
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  Back to Lobby
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Owner Level Settings Modal */}
+      {showSettingsModal && isOwner && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-bold text-white">Level Settings</h2>
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSettings} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">Level Title</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={60}
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-emerald-400"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">Sky Theme</label>
+                <div className="grid grid-cols-4 gap-2">
+                  {THEME_OPTIONS.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setEditTheme(t.id)}
+                      className={`py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                        editTheme === t.id
+                          ? 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editPublic}
+                    onChange={(e) => setEditPublic(e.target.checked)}
+                    className="accent-emerald-400 w-4 h-4"
+                  />
+                  <span className="text-xs font-semibold text-white">
+                    Public in One-Server Lobby
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editCollab}
+                    onChange={(e) => setEditCollab(e.target.checked)}
+                    className="accent-emerald-400 w-4 h-4"
+                  />
+                  <span className="text-xs font-semibold text-white">
+                    Allow Collaborative Building
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSettingsModal(false)}
+                  className="px-4 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  className="px-4 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  {savingSettings ? 'Saving...' : 'Save Settings'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
