@@ -2,11 +2,16 @@ import React, { useState } from 'react';
 import { signInWithPopup } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
 import { GraviterraLogo } from './GraviterraLogo';
-import { ArrowRight, Loader2 } from 'lucide-react';
+import { ArrowRight, Cpu, Loader2 } from 'lucide-react';
 
 const TITLE_BACKDROP_SRC = '/src/assets/images/graviterra_title_backdrop_1797518676533.jpg';
 
-export const LoginScreen: React.FC = () => {
+interface LoginScreenProps {
+  lowSpec: boolean;
+  onToggleLowSpec: () => void;
+}
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({ lowSpec, onToggleLowSpec }) => {
   const [signingIn, setSigningIn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
@@ -36,7 +41,7 @@ export const LoginScreen: React.FC = () => {
     <div className="relative w-full h-full overflow-hidden bg-slate-950 flex flex-col justify-between">
       {/* Full-Viewport Key Art Backdrop with Measured Scrim */}
       <div className="absolute inset-0">
-        {!imgFailed ? (
+        {!imgFailed && !lowSpec ? (
           <img
             src={TITLE_BACKDROP_SRC}
             alt="Floating grass islands and glowing gravity fields"
@@ -45,7 +50,7 @@ export const LoginScreen: React.FC = () => {
             className="w-full h-full object-cover object-center scale-[1.01]"
           />
         ) : (
-          <div className="w-full h-full bg-gradient-to-br from-sky-900 via-slate-900 to-emerald-950" />
+          <div className="w-full h-full bg-gradient-to-br from-sky-950 via-slate-900 to-emerald-950" />
         )}
         {/* Measured scrim preserving the right artwork while ensuring crisp >= 4.5:1 contrast on the left */}
         <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/60 to-slate-950/15" />
@@ -98,6 +103,37 @@ export const LoginScreen: React.FC = () => {
                 {error}
               </p>
             )}
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={lowSpec}
+              onClick={onToggleLowSpec}
+              className={`w-full flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                lowSpec
+                  ? 'bg-emerald-950/80 border-emerald-400/60 text-emerald-100'
+                  : 'bg-slate-900/85 border-slate-700/80 text-slate-200 hover:border-slate-500'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Cpu className={`w-4 h-4 shrink-0 ${lowSpec ? 'text-emerald-400' : 'text-slate-400'}`} />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold leading-tight">
+                    Low-End PC Mode
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    No WebGL · Half-res 2D · 30fps cap (saved in cookie)
+                  </div>
+                </div>
+              </div>
+              <span
+                className={`text-xs font-mono-num font-semibold shrink-0 ${
+                  lowSpec ? 'text-emerald-400' : 'text-slate-400'
+                }`}
+              >
+                {lowSpec ? 'ON' : 'OFF'}
+              </span>
+            </button>
 
             <p className="text-xs text-slate-300/80">
               Your Firebase account saves your levels, handle, and tunic color across devices.

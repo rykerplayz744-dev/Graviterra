@@ -68,6 +68,7 @@ interface GameWorkspaceProps {
   initialLevel: LevelRecord;
   profile: PlayerProfile;
   startInPlayMode: boolean;
+  lowSpec: boolean;
   onExitLobby: () => void;
 }
 
@@ -94,6 +95,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   initialLevel,
   profile,
   startInPlayMode,
+  lowSpec,
   onExitLobby,
 }) => {
   const [levelMeta, setLevelMeta] = useState<LevelRecord>(initialLevel);
@@ -545,29 +547,49 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     };
   }, [handleRestartRun, handleUndo, persistTilesNow, switchMode]);
 
-  // Isolated 60fps Game Loop + Offscreen Smooth Renderer + WebGL Pixel Shader Compositor
+  // Isolated 60fps (or 30fps Low-End) Game Loop + Optional WebGL Pixel Shader Compositor
   useEffect(() => {
     const displayCanvas = displayCanvasRef.current;
     if (!displayCanvas) return;
 
-    const offscreen = document.createElement('canvas');
-    offscreenCanvasRef.current = offscreen;
-    const offCtx = offscreen.getContext('2d');
-    if (!offCtx) return;
+    let renderCtx: CanvasRenderingContext2D | null = null;
+    let offscreen: HTMLCanvasElement | null = null;
+    let compositor: PixelShaderCompositor | null = null;
 
-    const compositor = new PixelShaderCompositor(displayCanvas);
-    compositorRef.current = compositor;
+    if (lowSpec) {
+      // Low-End PC Mode: ZERO WebGL context, ZERO offscreen buffer copies — direct 0.5x 2D canvas
+      renderCtx = displayCanvas.getContext('2d', { alpha: false });
+      offscreenCanvasRef.current = null;
+      compositorRef.current = null;
+    } else {
+      offscreen = document.createElement('canvas');
+      offscreenCanvasRef.current = offscreen;
+      renderCtx = offscreen.getContext('2d');
+      compositor = new PixelShaderCompositor(displayCanvas);
+      compositorRef.current = compositor;
+    }
+
+    if (!renderCtx) return;
+    const ctx = renderCtx;
+
+    let logicalW = 640;
+    let logicalH = 480;
+    const renderScale = lowSpec ? 0.5 : 1;
 
     const resize = () => {
       const parent = displayCanvas.parentElement;
       if (!parent) return;
-      const w = Math.max(320, parent.clientWidth);
-      const h = Math.max(240, parent.clientHeight);
-      if (displayCanvas.width !== w || displayCanvas.height !== h) {
-        displayCanvas.width = w;
-        displayCanvas.height = h;
-        offscreen.width = w;
-        offscreen.height = h;
+      logicalW = Math.max(320, parent.clientWidth);
+      logicalH = Math.max(240, parent.clientHeight);
+      const targetW = Math.max(160, Math.round(logicalW * renderScale));
+      const targetH = Math.max(120, Math.round(logicalH * renderScale));
+      if (displayCanvas.width !== targetW || displayCanvas.height !== targetH) {
+        displayCanvas.width = targetW;
+        displayCanvas.height = targetH;
+      }
+      if (offscreen && (offscreen.width !== logicalW || offscreen.height !== logicalH)) {
+        offscreen.width = logicalW;
+        offscreen.height = logicalH;
       }
     };
     resize();
@@ -580,23 +602,37 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
     const tick = (now: number) => {
       const rawDt = (now - lastTime) / 1000;
+      // In Low-End Mode, cap to a calm 30fps to cut CPU/GPU usage in half
+      if (lowSpec && rawDt < 0.031) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
       lastTime = now;
       const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
       elapsedTime += dt;
 
-      const w = offscreen.width;
-      const h = offscreen.height;
+      const w = logicalW;
+      const h = logicalH;
       const worldW = LEVEL_WIDTH * TILE_SIZE;
       const worldH = LEVEL_HEIGHT * TILE_SIZE;
       const cam = cameraRef.current;
       const player = playerRef.current;
       const held = keysHeldRef.current;
 
-      // Update tile pop animations
-      for (const [k, v] of tilePopTimersRef.current) {
-        const next = v - dt * 5.2;
-        if (next <= 0) tilePopTimersRef.current.delete(k);
-        else tilePopTimersRef.current.set(k, next);
+      // Update tile pop animations (skipped in Low-End Mode)
+      if (!lowSpec) {
+        for (const [k, v] of tilePopTimersRef.current) {
+          const next = v - dt * 5.2;
+          if (next <= 0) tilePopTimersRef.current.delete(k);
+          else tilePopTimersRef.current.set(k, next);
+        }
+      } else if (tilePopTimersRef.current.size > 0) {
+        tilePopTimersRef.current.clear();
+      }
+
+      // Trim excess particles in Low-End Mode
+      if (lowSpec && particlesRef.current.length > 20) {
+        particlesRef.current.splice(0, particlesRef.current.length - 20);
       }
 
       if (modeRef.current === 'play') {
@@ -621,7 +657,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           particlesRef.current,
           springTimersRef.current
         );
-        if (simEvents.shakeIntensity > cam.shake) {
+        if (!lowSpec && simEvents.shakeIntensity > cam.shake) {
           cam.shake = simEvents.shakeIntensity;
         }
 
@@ -691,37 +727,38 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         selectedTile: selectedToolRef.current,
       });
 
-      // === RENDER SMOOTH 2D WORLD TO OFFSCREEN BUFFER ===
-      drawParallaxBackdrop(offCtx, w, h, cam.x, cam.y, themeRef.current, elapsedTime);
+      // === RENDER 2D WORLD ===
+      ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+      drawParallaxBackdrop(ctx, w, h, cam.x, cam.y, themeRef.current, elapsedTime, lowSpec);
 
-      offCtx.save();
-      offCtx.translate(-Math.round(cam.x + shakeX), -Math.round(cam.y + shakeY));
+      ctx.save();
+      ctx.translate(-Math.round(cam.x + shakeX), -Math.round(cam.y + shakeY));
 
       // World boundary & subtle editor grid in Build Mode
       if (modeRef.current === 'build') {
         const pal = THEME_PALETTES[themeRef.current];
-        offCtx.strokeStyle = pal.gridColor;
-        offCtx.lineWidth = 1;
+        ctx.strokeStyle = pal.gridColor;
+        ctx.lineWidth = 1;
         const startCol = Math.max(0, Math.floor(cam.x / TILE_SIZE));
         const endCol = Math.min(LEVEL_WIDTH, Math.ceil((cam.x + w) / TILE_SIZE));
         const startRow = Math.max(0, Math.floor(cam.y / TILE_SIZE));
         const endRow = Math.min(LEVEL_HEIGHT, Math.ceil((cam.y + h) / TILE_SIZE));
 
-        offCtx.beginPath();
+        ctx.beginPath();
         for (let c = startCol; c <= endCol; c++) {
-          offCtx.moveTo(c * TILE_SIZE + 0.5, startRow * TILE_SIZE);
-          offCtx.lineTo(c * TILE_SIZE + 0.5, endRow * TILE_SIZE);
+          ctx.moveTo(c * TILE_SIZE + 0.5, startRow * TILE_SIZE);
+          ctx.lineTo(c * TILE_SIZE + 0.5, endRow * TILE_SIZE);
         }
         for (let r = startRow; r <= endRow; r++) {
-          offCtx.moveTo(startCol * TILE_SIZE, r * TILE_SIZE + 0.5);
-          offCtx.lineTo(endCol * TILE_SIZE, r * TILE_SIZE + 0.5);
+          ctx.moveTo(startCol * TILE_SIZE, r * TILE_SIZE + 0.5);
+          ctx.lineTo(endCol * TILE_SIZE, r * TILE_SIZE + 0.5);
         }
-        offCtx.stroke();
+        ctx.stroke();
 
         // Crisp world border outline
-        offCtx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-        offCtx.lineWidth = 2;
-        offCtx.strokeRect(0, 0, worldW, worldH);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(0, 0, worldW, worldH);
       }
 
       // Draw visible tiles with seamless 8-neighbor auto-tiling
@@ -734,6 +771,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
         activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
         springTimers: springTimersRef.current,
+        lowSpec,
       };
 
       for (let ty = minVisY; ty <= maxVisY; ty++) {
@@ -742,19 +780,19 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           const code = tilesRef.current[key];
           if (!code) continue;
 
-          const pop = tilePopTimersRef.current.get(key);
+          const pop = lowSpec ? 0 : tilePopTimersRef.current.get(key);
           if (pop && pop > 0) {
             const scale = 1 + Math.sin(pop * Math.PI) * 0.16;
             const cx = tx * TILE_SIZE + TILE_SIZE * 0.5;
             const cy = ty * TILE_SIZE + TILE_SIZE * 0.5;
-            offCtx.save();
-            offCtx.translate(cx, cy);
-            offCtx.scale(scale, scale);
-            offCtx.translate(-cx, -cy);
-            drawTile(offCtx, tilesRef.current, tx, ty, code, elapsedTime, tileRenderOpts);
-            offCtx.restore();
+            ctx.save();
+            ctx.translate(cx, cy);
+            ctx.scale(scale, scale);
+            ctx.translate(-cx, -cy);
+            drawTile(ctx, tilesRef.current, tx, ty, code, elapsedTime, tileRenderOpts);
+            ctx.restore();
           } else {
-            drawTile(offCtx, tilesRef.current, tx, ty, code, elapsedTime, tileRenderOpts);
+            drawTile(ctx, tilesRef.current, tx, ty, code, elapsedTime, tileRenderOpts);
           }
         }
       }
@@ -781,7 +819,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const activeEmote = peer.emote && peer.emoteUntil && peer.emoteUntil > nowMs ? peer.emote : null;
 
         if (peer.mode === 'play') {
-          drawCharacter(offCtx, {
+          drawCharacter(ctx, {
             x: vis.x,
             y: vis.y,
             angle: vis.angle,
@@ -792,28 +830,27 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             username: peer.username,
             emote: activeEmote,
             time: elapsedTime,
+            lowSpec,
           });
         } else if (peer.cursorTileX !== null && peer.cursorTileY !== null) {
           const rx = peer.cursorTileX * TILE_SIZE;
           const ry = peer.cursorTileY * TILE_SIZE;
-          offCtx.save();
-          offCtx.strokeStyle = peer.avatarColor;
-          offCtx.lineWidth = 2.5;
-          offCtx.strokeRect(rx + 1, ry + 1, TILE_SIZE - 2, TILE_SIZE - 2);
-          offCtx.fillStyle = peer.avatarColor;
-          offCtx.globalAlpha = 0.18;
-          offCtx.fillRect(rx, ry, TILE_SIZE, TILE_SIZE);
-          offCtx.globalAlpha = 1;
+          ctx.save();
+          ctx.strokeStyle = peer.avatarColor;
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(rx + 1, ry + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+          ctx.fillStyle = peer.avatarColor;
+          ctx.globalAlpha = 0.18;
+          ctx.fillRect(rx, ry, TILE_SIZE, TILE_SIZE);
+          ctx.globalAlpha = 1;
 
-          offCtx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
-          const tw = offCtx.measureText(peer.username).width;
-          offCtx.fillStyle = peer.avatarColor;
-          offCtx.beginPath();
-          offCtx.roundRect(rx, ry - 18, tw + 10, 15, 4);
-          offCtx.fill();
-          offCtx.fillStyle = '#0f172a';
-          offCtx.fillText(peer.username, rx + 5, ry - 7);
-          offCtx.restore();
+          ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
+          const tw = ctx.measureText(peer.username).width;
+          ctx.fillStyle = peer.avatarColor;
+          ctx.fillRect(rx, ry - 18, tw + 10, 15);
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(peer.username, rx + 5, ry - 7);
+          ctx.restore();
         }
       }
 
@@ -823,20 +860,20 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const hy = hoverTileRef.current.y;
         const px = hx * TILE_SIZE;
         const py = hy * TILE_SIZE;
-        offCtx.save();
+        ctx.save();
         if (selectedToolRef.current !== 'erase') {
-          offCtx.globalAlpha = 0.52;
-          drawTile(offCtx, tilesRef.current, hx, hy, selectedToolRef.current, elapsedTime);
-          offCtx.globalAlpha = 1;
-          offCtx.strokeStyle = '#34d399';
+          ctx.globalAlpha = 0.52;
+          drawTile(ctx, tilesRef.current, hx, hy, selectedToolRef.current, elapsedTime, { lowSpec });
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = '#34d399';
         } else {
-          offCtx.fillStyle = 'rgba(244, 63, 94, 0.25)';
-          offCtx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-          offCtx.strokeStyle = '#fb7185';
+          ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
+          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+          ctx.strokeStyle = '#fb7185';
         }
-        offCtx.lineWidth = 2;
-        offCtx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
-        offCtx.restore();
+        ctx.lineWidth = 2;
+        ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+        ctx.restore();
       }
 
       // Draw Local Player Character in Play Mode
@@ -845,7 +882,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           localEmoteRef.current && localEmoteRef.current.until > nowMs
             ? localEmoteRef.current.text
             : null;
-        drawCharacter(offCtx, {
+        drawCharacter(ctx, {
           x: player.x,
           y: player.y,
           angle: player.visualAngle,
@@ -860,25 +897,33 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           username: profile.username,
           emote: myEmote,
           time: elapsedTime,
+          lowSpec,
         });
       }
 
       // Draw pooled particles
       for (const p of particlesRef.current) {
         const alpha = Math.max(0, p.life / p.maxLife);
-        offCtx.save();
-        offCtx.globalAlpha = alpha;
-        offCtx.fillStyle = p.color;
-        offCtx.beginPath();
-        offCtx.arc(p.x, p.y, p.size * (0.45 + alpha * 0.55), 0, Math.PI * 2);
-        offCtx.fill();
-        offCtx.restore();
+        if (lowSpec) {
+          ctx.fillStyle = p.color;
+          ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+        } else {
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size * (0.45 + alpha * 0.55), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
       }
 
-      offCtx.restore();
+      ctx.restore();
 
-      // === APPLY LIVE PIXEL SHADER OVERLAY TO DISPLAY CANVAS ===
-      compositor.present(offscreen, shaderModeRef.current);
+      // === APPLY LIVE PIXEL SHADER OVERLAY (ONLY IN STANDARD MODE) ===
+      if (compositor && offscreen) {
+        compositor.present(offscreen, shaderModeRef.current);
+      }
 
       rafId = window.requestAnimationFrame(tick);
     };
@@ -888,9 +933,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resize);
-      compositor.dispose();
+      compositor?.dispose();
     };
-  }, [profile.avatarColor, profile.username]);
+  }, [lowSpec, profile.avatarColor, profile.username]);
 
   // Canvas pointer interaction for Build Mode painting, erasing & panning
   const getTileFromEvent = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -991,8 +1036,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-slate-950 select-none">
-      {/* Full-Viewport Isolated WebGL Pixel-Shaded Gameplay & Editor Canvas */}
+      {/* Full-Viewport Isolated WebGL Pixel-Shaded (or Low-End 2D) Canvas */}
       <canvas
+        key={lowSpec ? 'low' : 'std'}
         ref={displayCanvasRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -1002,7 +1048,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           hoverTileRef.current = null;
         }}
         onContextMenu={(e) => e.preventDefault()}
-        className={`block w-full h-full ${
+        className={`block w-full h-full ${lowSpec ? 'pixel-crisp' : ''} ${
           mode === 'build' ? 'cursor-crosshair' : 'cursor-default'
         }`}
       />
@@ -1144,14 +1190,23 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               </>
             )}
 
-            <button
-              type="button"
-              onClick={cycleShaderMode}
-              title="Toggle pixel shader intensity"
-              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-mono-num text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              {shaderLabel}
-            </button>
+            {lowSpec ? (
+              <span
+                title="Low-End PC Mode active (half-res 2D, 30fps, no WebGL)"
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-950/70 border border-emerald-400/40 text-xs font-mono-num text-emerald-300 whitespace-nowrap"
+              >
+                Low-End 30fps
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={cycleShaderMode}
+                title="Toggle pixel shader intensity"
+                className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-mono-num text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {shaderLabel}
+              </button>
+            )}
 
             <button
               type="button"

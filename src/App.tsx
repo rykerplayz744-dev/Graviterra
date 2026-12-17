@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth } from './lib/firebase';
 import { ensureUserAccount, getLevelById } from './lib/levelService';
+import { readLowSpecCookie, writeLowSpecCookie } from './lib/preferences';
 import { LevelRecord, PlayerProfile } from './types/game';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
@@ -14,9 +15,18 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<PlayerProfile | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
+  const [lowSpec, setLowSpec] = useState<boolean>(() => readLowSpecCookie());
 
   const [activeLevel, setActiveLevel] = useState<LevelRecord | null>(null);
   const [startPlayMode, setStartPlayMode] = useState<boolean>(false);
+
+  const handleToggleLowSpec = () => {
+    setLowSpec((prev) => {
+      const next = !prev;
+      writeLowSpecCookie(next);
+      return next;
+    });
+  };
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
@@ -90,18 +100,21 @@ export default function App() {
   return (
     <ErrorBoundary>
       {!user || !profile ? (
-        <LoginScreen />
+        <LoginScreen lowSpec={lowSpec} onToggleLowSpec={handleToggleLowSpec} />
       ) : activeLevel ? (
         <GameWorkspace
           key={activeLevel.id}
           initialLevel={activeLevel}
           profile={profile}
           startInPlayMode={startPlayMode}
+          lowSpec={lowSpec}
           onExitLobby={handleExitLobby}
         />
       ) : (
         <LobbyScreen
           profile={profile}
+          lowSpec={lowSpec}
+          onToggleLowSpec={handleToggleLowSpec}
           onProfileUpdate={setProfile}
           onOpenLevel={handleOpenLevel}
         />

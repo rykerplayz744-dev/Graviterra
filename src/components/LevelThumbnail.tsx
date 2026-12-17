@@ -12,9 +12,10 @@ import { drawParallaxBackdrop, drawTile } from '../engine/autotile';
 interface LevelThumbnailProps {
   tiles: Record<string, TileCode>;
   theme: LevelTheme;
+  lowSpec?: boolean;
 }
 
-export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({ tiles, theme }) => {
+export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({ tiles, theme, lowSpec = false }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -42,7 +43,7 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({ tiles, theme }) 
       if (pos.y > maxY) maxY = pos.y;
     }
 
-    drawParallaxBackdrop(ctx, w, h, 80, 40, theme, 1.2);
+    drawParallaxBackdrop(ctx, w, h, 80, 40, theme, 1.2, lowSpec);
 
     if (entries.length === 0) return;
 
@@ -60,18 +61,18 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({ tiles, theme }) 
     for (const [key, code] of entries) {
       const pos = parseTileKey(key);
       if (!pos) continue;
-      drawTile(ctx, tiles, pos.x, pos.y, code, 1.2);
+      drawTile(ctx, tiles, pos.x, pos.y, code, 1.2, { lowSpec });
     }
 
     ctx.restore();
-  }, [tiles, theme]);
+  }, [tiles, theme, lowSpec]);
 
   return (
     <canvas
       ref={canvasRef}
-      width={360}
-      height={192}
-      className="w-full h-40 object-cover block bg-slate-900"
+      width={lowSpec ? 180 : 360}
+      height={lowSpec ? 96 : 192}
+      className={`w-full h-40 object-cover block bg-slate-900 ${lowSpec ? 'pixel-crisp' : ''}`}
     />
   );
 };

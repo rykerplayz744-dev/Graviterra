@@ -702,6 +702,7 @@ export function drawCharacter(
     username?: string;
     emote?: string | null;
     time: number;
+    lowSpec?: boolean;
   }
 ) {
   const {
@@ -719,10 +720,11 @@ export function drawCharacter(
     username,
     emote,
     time,
+    lowSpec = false,
   } = params;
 
-  // Flowing scarf trail in world space
-  if (scarfTrail && scarfTrail.length >= 2) {
+  // Flowing scarf trail in world space (skipped in Low-End Mode)
+  if (!lowSpec && scarfTrail && scarfTrail.length >= 2) {
     ctx.save();
     ctx.strokeStyle = color;
     ctx.lineCap = 'round';
@@ -741,7 +743,36 @@ export function drawCharacter(
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(angle);
-  ctx.scale(squashX, squashY);
+  if (!lowSpec) {
+    ctx.scale(squashX, squashY);
+  }
+
+  if (lowSpec) {
+    // Fast flat-rect character for weak CPUs / integrated graphics
+    const stride = animState === 'run' ? Math.sin(runCycle) * 4.5 : 0;
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-7 + stride, 9, 6, 4);
+    ctx.fillRect(1 - stride, 9, 6, 4);
+    ctx.fillStyle = hurtFlash ? '#ffffff' : color;
+    ctx.fillRect(-8, -3, 16, 12);
+    ctx.fillStyle = hurtFlash ? '#ffffff' : '#f8fafc';
+    ctx.fillRect(-8, -14, 16, 12);
+    const eyeOffsetX = facing * 2.5;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(-5 + eyeOffsetX * 0.7, -10, 10, 5);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(-3 + eyeOffsetX * 0.9, -9, 2, 3);
+    ctx.fillRect(1 + eyeOffsetX * 0.9, -9, 2, 3);
+    ctx.restore();
+
+    if (username) {
+      ctx.font = '600 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(username, x, y - 22);
+    }
+    return;
+  }
 
   const bob = animState === 'idle' ? Math.sin(time * 4.5) * 1.1 : 0;
   const stride = animState === 'run' ? Math.sin(runCycle) * 5.5 : 0;

@@ -20,6 +20,7 @@ import { GraviterraLogo } from './GraviterraLogo';
 import { LevelThumbnail } from './LevelThumbnail';
 import {
   Check,
+  Cpu,
   Loader2,
   LogOut,
   Play,
@@ -33,6 +34,8 @@ import {
 
 interface LobbyScreenProps {
   profile: PlayerProfile;
+  lowSpec: boolean;
+  onToggleLowSpec: () => void;
   onProfileUpdate: (next: PlayerProfile) => void;
   onOpenLevel: (level: LevelRecord, startInPlayMode: boolean) => void;
 }
@@ -46,6 +49,8 @@ const THEME_LABELS: Record<LevelTheme, string> = {
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   profile,
+  lowSpec,
+  onToggleLowSpec,
   onProfileUpdate,
   onOpenLevel,
 }) => {
@@ -280,7 +285,22 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               </p>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={lowSpec}
+                onClick={onToggleLowSpec}
+                title="Disable WebGL shader, use half-res 2D canvas and 30fps cap for older PCs"
+                className={`flex items-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  lowSpec
+                    ? 'bg-emerald-950/70 border-emerald-400/60 text-emerald-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                }`}
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span>Low-End PC: {lowSpec ? 'ON' : 'OFF'}</span>
+              </button>
               <form onSubmit={handleJoinByCode} className="flex items-center gap-2">
                 <input
                   type="text"
@@ -364,7 +384,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                       onClick={() => onOpenLevel(lvl, true)}
                       className="relative cursor-pointer overflow-hidden border-b border-slate-800"
                     >
-                      <LevelThumbnail tiles={lvl.tiles} theme={lvl.theme} />
+                      <LevelThumbnail tiles={lvl.tiles} theme={lvl.theme} lowSpec={lowSpec} />
                       <div className="absolute inset-0 bg-slate-950/0 group-hover:bg-slate-950/25 transition-colors flex items-center justify-center">
                         <span className="opacity-0 group-hover:opacity-100 transition-opacity px-3.5 py-1.5 rounded-lg bg-slate-950/90 text-white text-xs font-semibold flex items-center gap-1.5">
                           <Play className="w-3.5 h-3.5 fill-current text-emerald-400" />

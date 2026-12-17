@@ -798,6 +798,193 @@ function drawGoalTile(ctx: CanvasRenderingContext2D, tx: number, ty: number, tim
   ctx.restore();
 }
 
+function drawLowSpecTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number,
+  code: TileCode,
+  options?: {
+    collectedCoins?: Set<string>;
+    activeCheckpointKey?: string | null;
+  }
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const key = tileKey(tx, ty);
+
+  if (code === 'g') {
+    const m = getNeighborMask(tiles, tx, ty, 'g');
+    ctx.fillStyle = '#6b3f24';
+    ctx.fillRect(x, y, s, s);
+    if (!m.w) {
+      ctx.fillStyle = '#472613';
+      ctx.fillRect(x, y, 3, s);
+    }
+    if (!m.e) {
+      ctx.fillStyle = '#3f2110';
+      ctx.fillRect(x + s - 3, y, 3, s);
+    }
+    if (!m.s) {
+      ctx.fillStyle = '#3b1e0e';
+      ctx.fillRect(x, y + s - 4, s, 4);
+    }
+    if (!m.n) {
+      ctx.fillStyle = '#2ec964';
+      ctx.fillRect(x, y, s, 9);
+      ctx.fillStyle = '#86efac';
+      ctx.fillRect(x, y, s, 2);
+    }
+    if (m.n && m.w && !m.nw) {
+      ctx.fillStyle = '#2ec964';
+      ctx.fillRect(x, y, 7, 7);
+    }
+    if (m.n && m.e && !m.ne) {
+      ctx.fillStyle = '#2ec964';
+      ctx.fillRect(x + s - 7, y, 7, 7);
+    }
+    return;
+  }
+
+  if (code === 's') {
+    const m = getNeighborMask(tiles, tx, ty, 's');
+    ctx.fillStyle = '#526075';
+    ctx.fillRect(x, y, s, s);
+    if (!m.n) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(x, y, s, 3);
+    }
+    if (!m.w) {
+      ctx.fillStyle = '#7c8ca3';
+      ctx.fillRect(x, y, 3, s);
+    }
+    if (!m.e) {
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(x + s - 3, y, 3, s);
+    }
+    if (!m.s) {
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(x, y + s - 4, s, 4);
+    }
+    return;
+  }
+
+  if (code === 'p') {
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(x, y, s, 11);
+    ctx.fillStyle = '#fde68a';
+    ctx.fillRect(x, y, s, 2);
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(x, y + 11, s, 4);
+    return;
+  }
+
+  if (code === 'i') {
+    const m = getNeighborMask(tiles, tx, ty, 'i');
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(x, y, s, s);
+    if (!m.n) {
+      ctx.fillStyle = '#e0f2fe';
+      ctx.fillRect(x, y, s, 4);
+    }
+    if (!m.s) {
+      ctx.fillStyle = '#0369a1';
+      ctx.fillRect(x, y + s - 4, s, 4);
+    }
+    return;
+  }
+
+  if (code === 'gu' || code === 'gd' || code === 'gl' || code === 'gr') {
+    const m = getNeighborMask(tiles, tx, ty, code);
+    const colors = {
+      gu: { bg: 'rgba(34, 211, 238, 0.24)', edge: '#22d3ee' },
+      gd: { bg: 'rgba(251, 191, 36, 0.24)', edge: '#fbbf24' },
+      gl: { bg: 'rgba(52, 211, 153, 0.24)', edge: '#34d399' },
+      gr: { bg: 'rgba(251, 113, 133, 0.24)', edge: '#fb7185' },
+    }[code];
+    ctx.fillStyle = colors.bg;
+    ctx.fillRect(x, y, s, s);
+    ctx.fillStyle = colors.edge;
+    if (!m.n) ctx.fillRect(x, y, s, 2);
+    if (!m.s) ctx.fillRect(x, y + s - 2, s, 2);
+    if (!m.w) ctx.fillRect(x, y, 2, s);
+    if (!m.e) ctx.fillRect(x + s - 2, y, 2, s);
+
+    // Single lightweight static chevron indicator
+    const cx = x + 16;
+    const cy = y + 16;
+    ctx.strokeStyle = colors.edge;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    if (code === 'gu') {
+      ctx.moveTo(cx - 5, cy + 3);
+      ctx.lineTo(cx, cy - 3);
+      ctx.lineTo(cx + 5, cy + 3);
+    } else if (code === 'gd') {
+      ctx.moveTo(cx - 5, cy - 3);
+      ctx.lineTo(cx, cy + 3);
+      ctx.lineTo(cx + 5, cy - 3);
+    } else if (code === 'gl') {
+      ctx.moveTo(cx + 3, cy - 5);
+      ctx.lineTo(cx - 3, cy);
+      ctx.lineTo(cx + 3, cy + 5);
+    } else {
+      ctx.moveTo(cx - 3, cy - 5);
+      ctx.lineTo(cx + 3, cy);
+      ctx.lineTo(cx - 3, cy + 5);
+    }
+    ctx.stroke();
+    return;
+  }
+
+  if (code === 'c') {
+    if (options?.collectedCoins?.has(key)) return;
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(x + 9, y + 7, 14, 18);
+    ctx.fillStyle = '#fef9c3';
+    ctx.fillRect(x + 13, y + 10, 4, 10);
+    return;
+  }
+
+  if (code === 'sp') {
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(x + 5, y + s - 6, s - 10, 6);
+    ctx.fillStyle = '#ec4899';
+    ctx.fillRect(x + 3, y + 10, s - 6, 9);
+    return;
+  }
+
+  if (code === 'ch') {
+    const active = options?.activeCheckpointKey === key;
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(x + 14, y + 4, 3, s - 6);
+    ctx.fillStyle = active ? '#10b981' : '#3b82f6';
+    ctx.fillRect(x + 17, y + 5, 13, 10);
+    return;
+  }
+
+  if (code === 'st') {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(x + 4, y + s - 7, s - 8, 7);
+    ctx.fillStyle = '#4ade80';
+    ctx.fillRect(x + 8, y + s - 5, s - 16, 3);
+    return;
+  }
+
+  if (code === 'go') {
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(x + 4, y + 4, s - 8, s - 4);
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(x + 9, y + 9, s - 18, s - 12);
+    return;
+  }
+
+  if (code === 'k') {
+    drawSpikesTile(ctx, tiles, tx, ty);
+  }
+}
+
 export function drawTile(
   ctx: CanvasRenderingContext2D,
   tiles: Record<string, TileCode>,
@@ -809,8 +996,14 @@ export function drawTile(
     collectedCoins?: Set<string>;
     activeCheckpointKey?: string | null;
     springTimers?: Map<string, number>;
+    lowSpec?: boolean;
   }
 ) {
+  if (options?.lowSpec) {
+    drawLowSpecTile(ctx, tiles, tx, ty, code, options);
+    return;
+  }
+
   const key = tileKey(tx, ty);
   switch (code) {
     case 'g':
@@ -915,9 +1108,21 @@ export function drawParallaxBackdrop(
   camX: number,
   camY: number,
   theme: LevelTheme,
-  time: number
+  time: number,
+  lowSpec = false
 ) {
   const pal = THEME_PALETTES[theme];
+
+  if (lowSpec) {
+    // Ultra-fast flat sky bands with zero gradients, clouds, or mountain vertex loops
+    ctx.fillStyle = pal.skyMid;
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = pal.skyTop;
+    ctx.fillRect(0, 0, width, height * 0.34);
+    ctx.fillStyle = pal.mountainNear;
+    ctx.fillRect(0, height * 0.84, width, height * 0.16);
+    return;
+  }
 
   // Rich atmospheric sky gradient
   const sky = ctx.createLinearGradient(0, 0, 0, height);
