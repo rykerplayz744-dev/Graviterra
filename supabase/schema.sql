@@ -38,7 +38,7 @@ create table if not exists public.levels (
   title text not null check (char_length(title) between 1 and 60),
   theme text not null default 'meadow' check (theme in ('meadow', 'sunset', 'twilight', 'alpine')),
   width integer not null default 64 check (width between 24 and 256),
-  height integer not null default 28 check (height = 28),
+  height integer not null default 32 check (height between 16 and 64),
   owner_id uuid not null references auth.users(id) on delete cascade,
   owner_name text not null default 'Creator' check (char_length(owner_name) between 1 and 24),
   is_public boolean not null default true,
