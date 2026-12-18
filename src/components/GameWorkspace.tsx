@@ -42,6 +42,13 @@ import {
   updateLevelSettings,
 } from '../lib/levelService';
 import { MultiplayerSession, TransportMode } from '../lib/multiplayer';
+import { PerfMode } from '../lib/preferences';
+import {
+  NO_GPU_SKY_COLORS,
+  createNoGpuPlayerElement,
+  renderNoGpuTilesToDom,
+  updateNoGpuPlayerDom,
+} from '../engine/noGpuDom';
 import { TileSwatch } from './TileSwatch';
 import {
   ArrowDown,
@@ -68,7 +75,7 @@ interface GameWorkspaceProps {
   initialLevel: LevelRecord;
   profile: PlayerProfile;
   startInPlayMode: boolean;
-  lowSpec: boolean;
+  perfMode: PerfMode;
   onExitLobby: () => void;
 }
 
@@ -95,9 +102,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   initialLevel,
   profile,
   startInPlayMode,
-  lowSpec,
+  perfMode,
   onExitLobby,
 }) => {
+  const lowSpec = perfMode === 'low';
+  const noGpu = perfMode === 'nogpu';
   const [levelMeta, setLevelMeta] = useState<LevelRecord>(initialLevel);
   const isOwner = levelMeta.ownerId === profile.uid;
   const canEdit = isOwner || (levelMeta.isPublic && levelMeta.allowCollab);
@@ -134,10 +143,19 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     finishTime: 0,
   });
 
-  // Isolated engine refs so React state never disrupts the 60fps canvas simulation
+  // Isolated engine refs so React state never disrupts the simulation
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compositorRef = useRef<PixelShaderCompositor | null>(null);
+
+  // Pure-CPU HTML/DOM refs used exclusively in No GPU Mode (ZERO <canvas> / WebGL)
+  const noGpuViewportRef = useRef<HTMLDivElement | null>(null);
+  const noGpuWorldRef = useRef<HTMLDivElement | null>(null);
+  const noGpuTilesRef = useRef<HTMLDivElement | null>(null);
+  const noGpuRemotesRef = useRef<HTMLDivElement | null>(null);
+  const noGpuPlayerContainerRef = useRef<HTMLDivElement | null>(null);
+  const noGpuHoverRef = useRef<HTMLDivElement | null>(null);
+  const tileVersionRef = useRef<number>(1);
 
   const tilesRef = useRef<Record<string, TileCode>>({ ...initialLevel.tiles });
   const themeRef = useRef<LevelTheme>(initialLevel.theme);
@@ -272,29 +290,35 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       if (nextCode === null) {
         delete tilesRef.current[key];
+        tileVersionRef.current += 1;
         if (broadcast) soundFX.playEraseTile();
-        spawnParticles(
-          particlesRef.current,
-          tx * TILE_SIZE + 16,
-          ty * TILE_SIZE + 16,
-          6,
-          '#94a3b8',
-          85,
-          2.6
-        );
+        if (!noGpu) {
+          spawnParticles(
+            particlesRef.current,
+            tx * TILE_SIZE + 16,
+            ty * TILE_SIZE + 16,
+            6,
+            '#94a3b8',
+            85,
+            2.6
+          );
+        }
       } else {
         tilesRef.current[key] = nextCode;
-        tilePopTimersRef.current.set(key, 1.0);
+        tileVersionRef.current += 1;
+        if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
         if (broadcast) soundFX.playPlaceTile(nextCode);
-        spawnParticles(
-          particlesRef.current,
-          tx * TILE_SIZE + 16,
-          ty * TILE_SIZE + 16,
-          6,
-          '#e2e8f0',
-          75,
-          2.6
-        );
+        if (!noGpu) {
+          spawnParticles(
+            particlesRef.current,
+            tx * TILE_SIZE + 16,
+            ty * TILE_SIZE + 16,
+            6,
+            '#e2e8f0',
+            75,
+            2.6
+          );
+        }
       }
 
       if (broadcast) {
@@ -302,7 +326,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         scheduleAutoSave();
       }
     },
-    [scheduleAutoSave, showNotice]
+    [noGpu, scheduleAutoSave, showNotice]
   );
 
   const handleUndo = useCallback(() => {
@@ -315,12 +339,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       soundFX.playEraseTile();
     } else {
       tilesRef.current[key] = last.prev;
-      tilePopTimersRef.current.set(key, 1.0);
+      if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
       soundFX.playPlaceTile(last.prev);
     }
+    tileVersionRef.current += 1;
     mpSessionRef.current?.sendTilePatch(last.x, last.y, last.prev);
     scheduleAutoSave();
-  }, [scheduleAutoSave]);
+  }, [noGpu, scheduleAutoSave]);
 
   const switchMode = useCallback((nextMode: PlayMode) => {
     if (nextMode === 'build' && !canEditRef.current) return;
@@ -422,6 +447,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         // Apply Firestore tile snapshot when we don't have unsaved local strokes pending
         if (!localDirtyRef.current) {
           tilesRef.current = { ...updated.tiles };
+          tileVersionRef.current += 1;
         }
       },
       () => {
@@ -547,8 +573,268 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     };
   }, [handleRestartRun, handleUndo, persistTilesNow, switchMode]);
 
-  // Isolated 60fps (or 30fps Low-End) Game Loop + Optional WebGL Pixel Shader Compositor
+  // Isolated Game Loop:
+  // - Standard Mode: 60fps 2D offscreen + WebGL Pixel Shader Compositor
+  // - Low-End PC Mode: 30fps half-res 2D canvas (zero WebGL)
+  // - No GPU Mode: 24fps pure CPU HTML/DOM blocks (zero <canvas>, zero WebGL, zero GPU transforms)
   useEffect(() => {
+    if (noGpu) {
+      const viewportEl = noGpuViewportRef.current;
+      const worldEl = noGpuWorldRef.current;
+      const tilesEl = noGpuTilesRef.current;
+      const remotesEl = noGpuRemotesRef.current;
+      const playerHostEl = noGpuPlayerContainerRef.current;
+      const hoverEl = noGpuHoverRef.current;
+      if (!viewportEl || !worldEl || !tilesEl || !remotesEl || !playerHostEl || !hoverEl) return;
+
+      offscreenCanvasRef.current = null;
+      compositorRef.current = null;
+
+      const localPlayerEl = createNoGpuPlayerElement(profile.avatarColor, profile.username);
+      playerHostEl.replaceChildren(localPlayerEl);
+
+      const remoteEls = new Map<string, { mode: PlayMode; el: HTMLDivElement }>();
+      remotesEl.replaceChildren();
+
+      let logicalW = Math.max(320, viewportEl.clientWidth || 640);
+      let logicalH = Math.max(240, viewportEl.clientHeight || 480);
+      const onResize = () => {
+        logicalW = Math.max(320, viewportEl.clientWidth || 640);
+        logicalH = Math.max(240, viewportEl.clientHeight || 480);
+      };
+      window.addEventListener('resize', onResize);
+
+      let rafId = 0;
+      let lastTime = performance.now();
+      let lastHudSync = 0;
+      let lastTileSig = '';
+      let lastSkyColor = '';
+      let lastBuildBorder = '';
+
+      const tickNoGpu = (now: number) => {
+        const rawDt = (now - lastTime) / 1000;
+        // Calm ~24fps pure CPU cadence so machines without GPUs never glitch or black-screen
+        if (rawDt < 0.040) {
+          rafId = window.requestAnimationFrame(tickNoGpu);
+          return;
+        }
+        lastTime = now;
+        const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+        const w = logicalW;
+        const h = logicalH;
+        const worldW = LEVEL_WIDTH * TILE_SIZE;
+        const worldH = LEVEL_HEIGHT * TILE_SIZE;
+        const cam = cameraRef.current;
+        const player = playerRef.current;
+        const held = keysHeldRef.current;
+
+        if (particlesRef.current.length > 0) {
+          particlesRef.current.length = 0;
+        }
+
+        if (modeRef.current === 'play') {
+          const input = {
+            left: held.has('a') || held.has('arrowleft'),
+            right: held.has('d') || held.has('arrowright'),
+            up: held.has('w') || held.has('arrowup'),
+            down: held.has('s') || held.has('arrowdown'),
+            jumpHeld:
+              held.has(' ') ||
+              (player.gravY === 1 && (held.has('w') || held.has('arrowup'))) ||
+              (player.gravY === -1 && (held.has('s') || held.has('arrowdown') || held.has('w') || held.has('arrowup'))),
+            jumpJustPressed: jumpJustPressedRef.current,
+          };
+          jumpJustPressedRef.current = false;
+
+          const simEvents = stepPlayerPhysics(
+            player,
+            tilesRef.current,
+            input,
+            dt,
+            particlesRef.current,
+            springTimersRef.current
+          );
+          particlesRef.current.length = 0;
+
+          const targetCamX = Math.max(0, Math.min(worldW - w, player.x - w * 0.5));
+          const targetCamY = Math.max(0, Math.min(worldH - h, player.y - h * 0.5));
+          cam.x += (targetCamX - cam.x) * Math.min(1, dt * 8);
+          cam.y += (targetCamY - cam.y) * Math.min(1, dt * 8);
+
+          if (now - lastHudSync > 120 || simEvents.goalJustReached) {
+            lastHudSync = now;
+            setHud({
+              runTime: player.runTime,
+              coins: player.coinsCount,
+              totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+              deaths: player.deaths,
+              gravX: player.gravX,
+              gravY: player.gravY,
+              finished: player.finished,
+              finishTime: player.finishTime,
+            });
+          }
+        } else {
+          jumpJustPressedRef.current = false;
+          const panSpeed = 460;
+          if (held.has('a') || held.has('arrowleft')) cam.x -= panSpeed * dt;
+          if (held.has('d') || held.has('arrowright')) cam.x += panSpeed * dt;
+          if (held.has('w') || held.has('arrowup')) cam.y -= panSpeed * dt;
+          if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
+          cam.x = Math.max(-64, Math.min(Math.max(0, worldW - w + 64), cam.x));
+          cam.y = Math.max(-64, Math.min(Math.max(0, worldH - h + 64), cam.y));
+        }
+
+        // Broadcast multiplayer presence
+        mpSessionRef.current?.sendPlayerState({
+          mode: modeRef.current,
+          x: player.x,
+          y: player.y,
+          vx: player.vx,
+          vy: player.vy,
+          gravX: player.gravX,
+          gravY: player.gravY,
+          facing: player.facing,
+          grounded: player.grounded,
+          animState: player.animState,
+          cursorTileX: modeRef.current === 'build' ? hoverTileRef.current?.x ?? null : null,
+          cursorTileY: modeRef.current === 'build' ? hoverTileRef.current?.y ?? null : null,
+          selectedTile: selectedToolRef.current,
+        });
+
+        // Sky color (flat solid color, zero gradients)
+        const skyColor = NO_GPU_SKY_COLORS[themeRef.current];
+        if (skyColor !== lastSkyColor) {
+          viewportEl.style.backgroundColor = skyColor;
+          lastSkyColor = skyColor;
+        }
+
+        // World camera offset via plain left/top (zero CSS transform)
+        worldEl.style.left = `${-Math.round(cam.x)}px`;
+        worldEl.style.top = `${-Math.round(cam.y)}px`;
+        const borderVal = modeRef.current === 'build' ? '2px solid rgba(255, 255, 255, 0.35)' : 'none';
+        if (borderVal !== lastBuildBorder) {
+          worldEl.style.border = borderVal;
+          lastBuildBorder = borderVal;
+        }
+
+        // Rebuild tile DOM layer ONLY when tiles, mode, collected coins, or checkpoint change
+        const tileSig = `${tileVersionRef.current}|${modeRef.current}|${
+          modeRef.current === 'play' ? player.collectedCoins.size : -1
+        }|${modeRef.current === 'play' ? player.activeCheckpointKey ?? '' : ''}`;
+        if (tileSig !== lastTileSig) {
+          lastTileSig = tileSig;
+          renderNoGpuTilesToDom(tilesEl, tilesRef.current, {
+            collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
+            activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
+          });
+        }
+
+        // Local player div (only visible in Play Mode)
+        if (modeRef.current === 'play') {
+          localPlayerEl.style.display = 'block';
+          updateNoGpuPlayerDom(localPlayerEl, {
+            x: player.x,
+            y: player.y,
+            gravX: player.gravX,
+            gravY: player.gravY,
+            facing: player.facing,
+            color: profile.avatarColor,
+            username: profile.username,
+            hurtFlash: player.hurtFlashTimer > 0,
+          });
+        } else {
+          localPlayerEl.style.display = 'none';
+        }
+
+        // Remote players & builder cursors
+        const activeUids = new Set<string>();
+        for (const [uid, peer] of remotePlayersRef.current) {
+          activeUids.add(uid);
+          let entry = remoteEls.get(uid);
+          if (!entry || entry.mode !== peer.mode) {
+            if (entry) entry.el.remove();
+            if (peer.mode === 'play') {
+              const el = createNoGpuPlayerElement(peer.avatarColor, peer.username);
+              remotesEl.appendChild(el);
+              entry = { mode: 'play', el };
+            } else {
+              const el = document.createElement('div');
+              el.style.position = 'absolute';
+              el.style.width = `${TILE_SIZE}px`;
+              el.style.height = `${TILE_SIZE}px`;
+              el.style.boxSizing = 'border-box';
+              el.style.border = `2px solid ${peer.avatarColor}`;
+              el.style.pointerEvents = 'none';
+              const tag = document.createElement('div');
+              tag.style.position = 'absolute';
+              tag.style.left = '0px';
+              tag.style.top = '-16px';
+              tag.style.backgroundColor = peer.avatarColor;
+              tag.style.color = '#0f172a';
+              tag.style.fontSize = '10px';
+              tag.style.fontWeight = '700';
+              tag.style.padding = '0 4px';
+              tag.style.whiteSpace = 'nowrap';
+              tag.textContent = peer.username;
+              el.appendChild(tag);
+              remotesEl.appendChild(el);
+              entry = { mode: 'build', el };
+            }
+            remoteEls.set(uid, entry);
+          }
+
+          if (peer.mode === 'play') {
+            updateNoGpuPlayerDom(entry.el, {
+              x: peer.x,
+              y: peer.y,
+              gravX: peer.gravX,
+              gravY: peer.gravY,
+              facing: peer.facing,
+              color: peer.avatarColor,
+              username: peer.username,
+            });
+          } else if (peer.cursorTileX !== null && peer.cursorTileY !== null) {
+            entry.el.style.display = 'block';
+            entry.el.style.left = `${peer.cursorTileX * TILE_SIZE}px`;
+            entry.el.style.top = `${peer.cursorTileY * TILE_SIZE}px`;
+          } else {
+            entry.el.style.display = 'none';
+          }
+        }
+        for (const [uid, entry] of remoteEls) {
+          if (!activeUids.has(uid)) {
+            entry.el.remove();
+            remoteEls.delete(uid);
+          }
+        }
+
+        // Build Mode hover box
+        if (modeRef.current === 'build' && canEditRef.current && hoverTileRef.current) {
+          hoverEl.style.display = 'block';
+          hoverEl.style.left = `${hoverTileRef.current.x * TILE_SIZE}px`;
+          hoverEl.style.top = `${hoverTileRef.current.y * TILE_SIZE}px`;
+          const isErase = selectedToolRef.current === 'erase';
+          hoverEl.style.border = isErase ? '2px solid #fb7185' : '2px solid #34d399';
+          hoverEl.style.backgroundColor = isErase ? 'rgba(244, 63, 94, 0.28)' : 'rgba(52, 211, 153, 0.22)';
+        } else {
+          hoverEl.style.display = 'none';
+        }
+
+        rafId = window.requestAnimationFrame(tickNoGpu);
+      };
+
+      rafId = window.requestAnimationFrame(tickNoGpu);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        window.removeEventListener('resize', onResize);
+        remoteEls.clear();
+        remotesEl.replaceChildren();
+        playerHostEl.replaceChildren();
+      };
+    }
+
     const displayCanvas = displayCanvasRef.current;
     if (!displayCanvas) return;
 
@@ -935,13 +1221,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       window.removeEventListener('resize', resize);
       compositor?.dispose();
     };
-  }, [lowSpec, profile.avatarColor, profile.username]);
+  }, [lowSpec, noGpu, profile.avatarColor, profile.username]);
 
-  // Canvas pointer interaction for Build Mode painting, erasing & panning
-  const getTileFromEvent = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = displayCanvasRef.current;
-    if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
+  // Viewport pointer interaction for Build Mode painting, erasing & panning
+  const getTileFromEvent = (e: React.PointerEvent<HTMLElement>) => {
+    const surface = noGpu ? noGpuViewportRef.current : displayCanvasRef.current;
+    if (!surface) return null;
+    const rect = surface.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const wx = sx + cameraRef.current.x;
@@ -952,7 +1238,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     return { x: tx, y: ty };
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (modeRef.current !== 'build') return;
     e.currentTarget.setPointerCapture(e.pointerId);
 
@@ -981,7 +1267,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const ps = pointerStateRef.current;
     const tile = getTileFromEvent(e);
     hoverTileRef.current = tile;
@@ -1036,29 +1322,73 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-slate-950 select-none">
-      {/* Full-Viewport Isolated WebGL Pixel-Shaded (or Low-End 2D) Canvas */}
-      <canvas
-        key={lowSpec ? 'low' : 'std'}
-        ref={displayCanvasRef}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        onPointerLeave={() => {
-          hoverTileRef.current = null;
-        }}
-        onContextMenu={(e) => e.preventDefault()}
-        className={`block w-full h-full ${lowSpec ? 'pixel-crisp' : ''} ${
-          mode === 'build' ? 'cursor-crosshair' : 'cursor-default'
-        }`}
-      />
+      {/* Full-Viewport Game Stage: Pure CPU HTML/DOM (No GPU) OR Isolated Canvas (Standard / Low-End) */}
+      {noGpu ? (
+        <div
+          ref={noGpuViewportRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onPointerLeave={() => {
+            hoverTileRef.current = null;
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          className={`relative w-full h-full overflow-hidden ${
+            mode === 'build' ? 'cursor-crosshair' : 'cursor-default'
+          }`}
+        >
+          <div
+            ref={noGpuWorldRef}
+            style={{
+              position: 'absolute',
+              left: '0px',
+              top: '0px',
+              width: `${LEVEL_WIDTH * TILE_SIZE}px`,
+              height: `${LEVEL_HEIGHT * TILE_SIZE}px`,
+              pointerEvents: 'none',
+            }}
+          >
+            <div ref={noGpuTilesRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+            <div ref={noGpuRemotesRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+            <div
+              ref={noGpuHoverRef}
+              style={{
+                display: 'none',
+                position: 'absolute',
+                width: `${TILE_SIZE}px`,
+                height: `${TILE_SIZE}px`,
+                boxSizing: 'border-box',
+                pointerEvents: 'none',
+              }}
+            />
+            <div ref={noGpuPlayerContainerRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+          </div>
+        </div>
+      ) : (
+        <canvas
+          key={lowSpec ? 'low' : 'std'}
+          ref={displayCanvasRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onPointerLeave={() => {
+            hoverTileRef.current = null;
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          className={`block w-full h-full ${lowSpec ? 'pixel-crisp' : ''} ${
+            mode === 'build' ? 'cursor-crosshair' : 'cursor-default'
+          }`}
+        />
+      )}
 
       {/* Low-Occlusion Perimeter HUD Overlay (pointer-events-none wrapper, ZERO backdrop-filter!) */}
       <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-3 sm:p-4">
         {/* TOP PERIMETER BAR */}
         <div className="flex items-start justify-between gap-3 flex-wrap">
           {/* Top-Left: Navigation, Level Name & Collaborator Count */}
-          <div className="pointer-events-auto flex items-center gap-2 bg-slate-950/92 border border-slate-800 rounded-xl px-2.5 py-1.5 shadow-lg">
+          <div className={`pointer-events-auto flex items-center gap-2 bg-slate-950/92 border border-slate-800 rounded-xl px-2.5 py-1.5 ${noGpu ? '' : 'shadow-lg'}`}>
             <button
               type="button"
               onClick={onExitLobby}
@@ -1190,7 +1520,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               </>
             )}
 
-            {lowSpec ? (
+            {noGpu ? (
+              <span
+                title="No GPU Mode active (pure CPU HTML blocks, zero canvas, zero WebGL)"
+                className="px-2.5 py-1.5 rounded-lg bg-amber-950/80 border border-amber-400/50 text-xs font-mono-num text-amber-300 whitespace-nowrap"
+              >
+                No GPU Mode
+              </span>
+            ) : lowSpec ? (
               <span
                 title="Low-End PC Mode active (half-res 2D, 30fps, no WebGL)"
                 className="px-2.5 py-1.5 rounded-lg bg-emerald-950/70 border border-emerald-400/40 text-xs font-mono-num text-emerald-300 whitespace-nowrap"
@@ -1316,7 +1653,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                           : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
                       }`}
                     >
-                      <TileSwatch code={item.code} size={24} />
+                      <TileSwatch code={item.code} size={24} noGpu={noGpu} />
                       <span className="text-xs font-semibold whitespace-nowrap">
                         {item.shortLabel}
                       </span>

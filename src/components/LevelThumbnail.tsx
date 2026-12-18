@@ -8,17 +8,26 @@ import {
   parseTileKey,
 } from '../types/game';
 import { drawParallaxBackdrop, drawTile } from '../engine/autotile';
+import { NO_GPU_SKY_COLORS } from '../engine/noGpuDom';
+import { PerfMode } from '../lib/preferences';
 
 interface LevelThumbnailProps {
   tiles: Record<string, TileCode>;
   theme: LevelTheme;
-  lowSpec?: boolean;
+  perfMode?: PerfMode;
 }
 
-export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({ tiles, theme, lowSpec = false }) => {
+export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({
+  tiles,
+  theme,
+  perfMode = 'standard',
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lowSpec = perfMode === 'low';
+  const noGpu = perfMode === 'nogpu';
 
   useEffect(() => {
+    if (noGpu) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -28,7 +37,6 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({ tiles, theme, lo
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Find bounding box of tiles to frame thumbnail nicely
     let minX = LEVEL_WIDTH;
     let maxX = 0;
     let minY = LEVEL_HEIGHT;
@@ -65,7 +73,26 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({ tiles, theme, lo
     }
 
     ctx.restore();
-  }, [tiles, theme, lowSpec]);
+  }, [tiles, theme, lowSpec, noGpu]);
+
+  if (noGpu) {
+    const count = Object.keys(tiles).length;
+    const gravCount = Object.values(tiles).filter(
+      (c) => c === 'gu' || c === 'gd' || c === 'gl' || c === 'gr'
+    ).length;
+
+    return (
+      <div
+        style={{ backgroundColor: NO_GPU_SKY_COLORS[theme] }}
+        className="w-full h-40 flex flex-col justify-end p-3 select-none"
+      >
+        <div className="h-3 w-2/3 bg-emerald-400 border-b-4 border-amber-900 mb-2" />
+        <div className="text-xs font-mono-num text-white bg-slate-950/80 px-2.5 py-1 rounded self-start">
+          {count} blocks · {gravCount} gravity tiles
+        </div>
+      </div>
+    );
+  }
 
   return (
     <canvas

@@ -1,20 +1,32 @@
 import React, { useState } from 'react';
 import { signInWithPopup } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
+import { PerfMode } from '../lib/preferences';
 import { GraviterraLogo } from './GraviterraLogo';
-import { ArrowRight, Cpu, Loader2 } from 'lucide-react';
+import { ArrowRight, Cpu, Loader2, MonitorOff } from 'lucide-react';
 
 const TITLE_BACKDROP_SRC = '/src/assets/images/graviterra_title_backdrop_1797518676533.jpg';
 
 interface LoginScreenProps {
-  lowSpec: boolean;
-  onToggleLowSpec: () => void;
+  perfMode: PerfMode;
+  onChangePerfMode: (mode: PerfMode) => void;
 }
 
-export const LoginScreen: React.FC<LoginScreenProps> = ({ lowSpec, onToggleLowSpec }) => {
+export const LoginScreen: React.FC<LoginScreenProps> = ({ perfMode, onChangePerfMode }) => {
   const [signingIn, setSigningIn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
+
+  const isLow = perfMode === 'low';
+  const isNoGpu = perfMode === 'nogpu';
+
+  const handleToggleLow = () => {
+    onChangePerfMode(isLow ? 'standard' : 'low');
+  };
+
+  const handleToggleNoGpu = () => {
+    onChangePerfMode(isNoGpu ? 'standard' : 'nogpu');
+  };
 
   const handleGoogleLogin = async () => {
     setSigningIn(true);
@@ -39,23 +51,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ lowSpec, onToggleLowSp
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-slate-950 flex flex-col justify-between">
-      {/* Full-Viewport Key Art Backdrop with Measured Scrim */}
-      <div className="absolute inset-0">
-        {!imgFailed && !lowSpec ? (
-          <img
-            src={TITLE_BACKDROP_SRC}
-            alt="Floating grass islands and glowing gravity fields"
-            referrerPolicy="no-referrer"
-            onError={() => setImgFailed(true)}
-            className="w-full h-full object-cover object-center scale-[1.01]"
-          />
-        ) : (
-          <div className="w-full h-full bg-gradient-to-br from-sky-950 via-slate-900 to-emerald-950" />
-        )}
-        {/* Measured scrim preserving the right artwork while ensuring crisp >= 4.5:1 contrast on the left */}
-        <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/60 to-slate-950/15" />
-        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-transparent to-slate-950/35" />
-      </div>
+      {/* Full-Viewport Key Art Backdrop (completely flat solid bg in No GPU Mode) */}
+      {!isNoGpu && (
+        <div className="absolute inset-0">
+          {!imgFailed && !isLow ? (
+            <img
+              src={TITLE_BACKDROP_SRC}
+              alt="Floating grass islands and glowing gravity fields"
+              referrerPolicy="no-referrer"
+              onError={() => setImgFailed(true)}
+              className="w-full h-full object-cover object-center scale-[1.01]"
+            />
+          ) : (
+            <div className="w-full h-full bg-gradient-to-br from-sky-950 via-slate-900 to-emerald-950" />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-950/60 to-slate-950/15" />
+          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-transparent to-slate-950/35" />
+        </div>
+      )}
 
       {/* Main Hero Lockup & Login Card over Calm Left Negative Space */}
       <main className="relative z-10 flex-1 flex items-center px-8 sm:px-14 lg:px-20 max-w-2xl">
@@ -72,12 +85,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ lowSpec, onToggleLowSp
             </p>
           </div>
 
-          <div className="pt-1 space-y-3 max-w-sm">
+          <div className="pt-1 space-y-3 max-w-md">
             <button
               type="button"
               onClick={handleGoogleLogin}
               disabled={signingIn}
-              className="w-full flex items-center justify-center gap-3 px-6 py-3.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 active:scale-[0.99] text-slate-950 font-display font-bold text-base shadow-lg shadow-emerald-950/50 transition-all disabled:opacity-60 cursor-pointer"
+              className="w-full flex items-center justify-center gap-3 px-6 py-3.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-display font-bold text-base transition-colors disabled:opacity-60 cursor-pointer"
             >
               {signingIn ? (
                 <>
@@ -104,39 +117,73 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ lowSpec, onToggleLowSp
               </p>
             )}
 
-            <button
-              type="button"
-              role="switch"
-              aria-checked={lowSpec}
-              onClick={onToggleLowSpec}
-              className={`w-full flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
-                lowSpec
-                  ? 'bg-emerald-950/80 border-emerald-400/60 text-emerald-100'
-                  : 'bg-slate-900/85 border-slate-700/80 text-slate-200 hover:border-slate-500'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Cpu className={`w-4 h-4 shrink-0 ${lowSpec ? 'text-emerald-400' : 'text-slate-400'}`} />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold leading-tight">
-                    Low-End PC Mode
-                  </div>
-                  <div className="text-[11px] text-slate-400 truncate">
-                    No WebGL · Half-res 2D · 30fps cap (saved in cookie)
-                  </div>
-                </div>
-              </div>
-              <span
-                className={`text-xs font-mono-num font-semibold shrink-0 ${
-                  lowSpec ? 'text-emerald-400' : 'text-slate-400'
+            {/* Mutually Exclusive Performance Mode Toggles (Saved in Cookies) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isLow}
+                onClick={handleToggleLow}
+                className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                  isLow
+                    ? 'bg-emerald-950 border-emerald-400/70 text-emerald-100'
+                    : 'bg-slate-900 border-slate-700/80 text-slate-200 hover:border-slate-500'
                 }`}
               >
-                {lowSpec ? 'ON' : 'OFF'}
-              </span>
-            </button>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Cpu className={`w-4 h-4 shrink-0 ${isLow ? 'text-emerald-400' : 'text-slate-400'}`} />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold leading-tight whitespace-nowrap">
+                      Low-End PC Mode
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      Half-res 2D · 30fps
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`text-xs font-mono-num font-semibold shrink-0 ${
+                    isLow ? 'text-emerald-400' : 'text-slate-400'
+                  }`}
+                >
+                  {isLow ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isNoGpu}
+                onClick={handleToggleNoGpu}
+                className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                  isNoGpu
+                    ? 'bg-amber-950 border-amber-400/70 text-amber-100'
+                    : 'bg-slate-900 border-slate-700/80 text-slate-200 hover:border-slate-500'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <MonitorOff className={`w-4 h-4 shrink-0 ${isNoGpu ? 'text-amber-400' : 'text-slate-400'}`} />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold leading-tight whitespace-nowrap">
+                      No GPU Mode
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      Pure CPU · Zero canvas
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`text-xs font-mono-num font-semibold shrink-0 ${
+                    isNoGpu ? 'text-amber-400' : 'text-slate-400'
+                  }`}
+                >
+                  {isNoGpu ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            </div>
 
             <p className="text-xs text-slate-300/80">
-              Your Firebase account saves your levels, handle, and tunic color across devices.
+              Performance preference is saved in cookies. Your Firebase account saves your levels across devices.
             </p>
           </div>
         </div>

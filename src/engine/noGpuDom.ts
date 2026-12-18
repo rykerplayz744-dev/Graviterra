@@ -1,0 +1,219 @@
+import { LevelTheme, TILE_SIZE, TileCode, parseTileKey, tileKey } from '../types/game';
+
+export const NO_GPU_SKY_COLORS: Record<LevelTheme, string> = {
+  meadow: '#2563eb',
+  sunset: '#9d174d',
+  twilight: '#0f172a',
+  alpine: '#0284c7',
+};
+
+/**
+ * Pure CPU HTML/CSS tile renderer with ZERO <canvas>, ZERO WebGL, ZERO GPU transforms/filters.
+ * Preserves seamless auto-tiling borders across connected grass, stone, ice, bridges, and gravity zones.
+ */
+export function renderNoGpuTilesToDom(
+  container: HTMLDivElement,
+  tiles: Record<string, TileCode>,
+  options?: {
+    collectedCoins?: Set<string>;
+    activeCheckpointKey?: string | null;
+  }
+) {
+  const frag = document.createDocumentFragment();
+
+  for (const [key, code] of Object.entries(tiles)) {
+    const pos = parseTileKey(key);
+    if (!pos) continue;
+
+    if (code === 'c' && options?.collectedCoins?.has(key)) continue;
+
+    const el = document.createElement('div');
+    const style = el.style;
+    style.position = 'absolute';
+    style.left = `${pos.x * TILE_SIZE}px`;
+    style.top = `${pos.y * TILE_SIZE}px`;
+    style.width = `${TILE_SIZE}px`;
+    style.height = `${TILE_SIZE}px`;
+    style.boxSizing = 'border-box';
+    style.pointerEvents = 'none';
+
+    const same = (dx: number, dy: number) => tiles[tileKey(pos.x + dx, pos.y + dy)] === code;
+
+    if (code === 'g') {
+      style.backgroundColor = '#6b3f24';
+      if (!same(0, -1)) style.borderTop = '8px solid #2ec964';
+      if (!same(0, 1)) style.borderBottom = '4px solid #3b1e0e';
+      if (!same(-1, 0)) style.borderLeft = '3px solid #472613';
+      if (!same(1, 0)) style.borderRight = '3px solid #3f2110';
+    } else if (code === 's') {
+      style.backgroundColor = '#526075';
+      if (!same(0, -1)) style.borderTop = '3px solid #94a3b8';
+      if (!same(0, 1)) style.borderBottom = '4px solid #1e293b';
+      if (!same(-1, 0)) style.borderLeft = '3px solid #7c8ca3';
+      if (!same(1, 0)) style.borderRight = '3px solid #334155';
+    } else if (code === 'p') {
+      style.height = '14px';
+      style.backgroundColor = '#d97706';
+      style.borderTop = '2px solid #fde68a';
+      style.borderBottom = '4px solid #78350f';
+    } else if (code === 'i') {
+      style.backgroundColor = '#38bdf8';
+      if (!same(0, -1)) style.borderTop = '4px solid #e0f2fe';
+      if (!same(0, 1)) style.borderBottom = '4px solid #0369a1';
+      if (!same(-1, 0)) style.borderLeft = '2px solid #bae6fd';
+      if (!same(1, 0)) style.borderRight = '2px solid #0284c7';
+    } else if (code === 'gu' || code === 'gd' || code === 'gl' || code === 'gr') {
+      const cfg = {
+        gu: { bg: 'rgba(34, 211, 238, 0.25)', edge: '#22d3ee', sym: '↑' },
+        gd: { bg: 'rgba(251, 191, 36, 0.25)', edge: '#fbbf24', sym: '↓' },
+        gl: { bg: 'rgba(52, 211, 153, 0.25)', edge: '#34d399', sym: '←' },
+        gr: { bg: 'rgba(251, 113, 133, 0.25)', edge: '#fb7185', sym: '→' },
+      }[code];
+      style.backgroundColor = cfg.bg;
+      if (!same(0, -1)) style.borderTop = `2px solid ${cfg.edge}`;
+      if (!same(0, 1)) style.borderBottom = `2px solid ${cfg.edge}`;
+      if (!same(-1, 0)) style.borderLeft = `2px solid ${cfg.edge}`;
+      if (!same(1, 0)) style.borderRight = `2px solid ${cfg.edge}`;
+      style.color = cfg.edge;
+      style.fontSize = '15px';
+      style.fontWeight = '700';
+      style.lineHeight = `${TILE_SIZE - 4}px`;
+      style.textAlign = 'center';
+      el.textContent = cfg.sym;
+    } else if (code === 'c') {
+      style.left = `${pos.x * TILE_SIZE + 8}px`;
+      style.top = `${pos.y * TILE_SIZE + 6}px`;
+      style.width = '16px';
+      style.height = '20px';
+      style.backgroundColor = '#facc15';
+      style.border = '2px solid #b45309';
+    } else if (code === 'sp') {
+      style.top = `${pos.y * TILE_SIZE + 12}px`;
+      style.height = '20px';
+      style.backgroundColor = '#475569';
+      style.borderTop = '8px solid #ec4899';
+    } else if (code === 'k') {
+      style.backgroundColor = 'transparent';
+      style.color = '#ef4444';
+      style.fontSize = '16px';
+      style.fontWeight = '800';
+      style.lineHeight = `${TILE_SIZE}px`;
+      style.textAlign = 'center';
+      el.textContent = '▲▲';
+    } else if (code === 'ch') {
+      const active = options?.activeCheckpointKey === key;
+      style.left = `${pos.x * TILE_SIZE + 12}px`;
+      style.width = '16px';
+      style.borderLeft = '3px solid #e2e8f0';
+      const flag = document.createElement('div');
+      flag.style.width = '13px';
+      flag.style.height = '11px';
+      flag.style.marginTop = '4px';
+      flag.style.backgroundColor = active ? '#10b981' : '#3b82f6';
+      el.appendChild(flag);
+    } else if (code === 'st') {
+      style.top = `${pos.y * TILE_SIZE + 22}px`;
+      style.height = '10px';
+      style.backgroundColor = '#1e293b';
+      style.borderTop = '4px solid #4ade80';
+    } else if (code === 'go') {
+      style.left = `${pos.x * TILE_SIZE + 4}px`;
+      style.top = `${pos.y * TILE_SIZE + 2}px`;
+      style.width = '24px';
+      style.height = '30px';
+      style.backgroundColor = '#fef08a';
+      style.border = '4px solid #f59e0b';
+    }
+
+    frag.appendChild(el);
+  }
+
+  container.replaceChildren(frag);
+}
+
+/**
+ * Updates a pure-CPU HTML player avatar div without CSS transforms or GPU compositing layers.
+ */
+export function updateNoGpuPlayerDom(
+  el: HTMLDivElement,
+  params: {
+    x: number;
+    y: number;
+    gravX: number;
+    gravY: number;
+    facing: number;
+    color: string;
+    username: string;
+    hurtFlash?: boolean;
+  }
+) {
+  const { x, y, gravX, gravY, facing, color, username, hurtFlash } = params;
+  el.style.left = `${Math.round(x - 11)}px`;
+  el.style.top = `${Math.round(y - 13)}px`;
+
+  // Compute world look direction from gravity + character-local facing
+  const worldLookX = gravY !== 0 ? facing * (gravY === -1 ? -1 : 1) : 0;
+  const worldLookY = gravX !== 0 ? facing * (gravX === 1 ? -1 : 1) : 0;
+
+  const body = el.firstElementChild as HTMLDivElement | null;
+  if (!body) return;
+  body.style.backgroundColor = hurtFlash ? '#ffffff' : color;
+
+  // Position boots edge on whichever side gravity pulls toward
+  body.style.borderTop = gravY === -1 ? '4px solid #0f172a' : '2px solid #f8fafc';
+  body.style.borderBottom = gravY === 1 ? '4px solid #0f172a' : '2px solid #f8fafc';
+  body.style.borderLeft = gravX === -1 ? '4px solid #0f172a' : '2px solid #f8fafc';
+  body.style.borderRight = gravX === 1 ? '4px solid #0f172a' : '2px solid #f8fafc';
+
+  const visor = body.firstElementChild as HTMLDivElement | null;
+  if (visor) {
+    const vx = 5 + worldLookX * 3 - gravX * 2;
+    const vy = 6 + worldLookY * 3 - gravY * 2;
+    visor.style.left = `${vx}px`;
+    visor.style.top = `${vy}px`;
+  }
+
+  const label = el.lastElementChild as HTMLDivElement | null;
+  if (label && label.textContent !== username) {
+    label.textContent = username;
+  }
+}
+
+export function createNoGpuPlayerElement(color: string, username: string): HTMLDivElement {
+  const wrapper = document.createElement('div');
+  wrapper.style.position = 'absolute';
+  wrapper.style.width = '22px';
+  wrapper.style.height = '26px';
+  wrapper.style.pointerEvents = 'none';
+
+  const body = document.createElement('div');
+  body.style.position = 'relative';
+  body.style.width = '22px';
+  body.style.height = '26px';
+  body.style.boxSizing = 'border-box';
+  body.style.backgroundColor = color;
+
+  const visor = document.createElement('div');
+  visor.style.position = 'absolute';
+  visor.style.width = '8px';
+  visor.style.height = '5px';
+  visor.style.backgroundColor = '#0f172a';
+  visor.style.borderBottom = '2px solid #38bdf8';
+  body.appendChild(visor);
+
+  const label = document.createElement('div');
+  label.style.position = 'absolute';
+  label.style.left = '-28px';
+  label.style.top = '-18px';
+  label.style.width = '78px';
+  label.style.textAlign = 'center';
+  label.style.fontSize = '10px';
+  label.style.fontWeight = '700';
+  label.style.color = '#f8fafc';
+  label.style.whiteSpace = 'nowrap';
+  label.textContent = username;
+
+  wrapper.appendChild(body);
+  wrapper.appendChild(label);
+  return wrapper;
+}

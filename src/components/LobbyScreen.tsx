@@ -16,6 +16,7 @@ import {
   getLevelById,
   updatePlayerProfile,
 } from '../lib/levelService';
+import { PerfMode } from '../lib/preferences';
 import { GraviterraLogo } from './GraviterraLogo';
 import { LevelThumbnail } from './LevelThumbnail';
 import {
@@ -23,6 +24,7 @@ import {
   Cpu,
   Loader2,
   LogOut,
+  MonitorOff,
   Play,
   Plus,
   RefreshCw,
@@ -34,8 +36,8 @@ import {
 
 interface LobbyScreenProps {
   profile: PlayerProfile;
-  lowSpec: boolean;
-  onToggleLowSpec: () => void;
+  perfMode: PerfMode;
+  onChangePerfMode: (mode: PerfMode) => void;
   onProfileUpdate: (next: PlayerProfile) => void;
   onOpenLevel: (level: LevelRecord, startInPlayMode: boolean) => void;
 }
@@ -49,8 +51,8 @@ const THEME_LABELS: Record<LevelTheme, string> = {
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   profile,
-  lowSpec,
-  onToggleLowSpec,
+  perfMode,
+  onChangePerfMode,
   onProfileUpdate,
   onOpenLevel,
 }) => {
@@ -289,17 +291,32 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               <button
                 type="button"
                 role="switch"
-                aria-checked={lowSpec}
-                onClick={onToggleLowSpec}
-                title="Disable WebGL shader, use half-res 2D canvas and 30fps cap for older PCs"
+                aria-checked={perfMode === 'low'}
+                onClick={() => onChangePerfMode(perfMode === 'low' ? 'standard' : 'low')}
+                title="Half-res 2D canvas and 30fps cap for older PCs"
                 className={`flex items-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  lowSpec
+                  perfMode === 'low'
                     ? 'bg-emerald-950/70 border-emerald-400/60 text-emerald-300'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
                 }`}
               >
                 <Cpu className="w-3.5 h-3.5" />
-                <span>Low-End PC: {lowSpec ? 'ON' : 'OFF'}</span>
+                <span>Low-End PC: {perfMode === 'low' ? 'ON' : 'OFF'}</span>
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={perfMode === 'nogpu'}
+                onClick={() => onChangePerfMode(perfMode === 'nogpu' ? 'standard' : 'nogpu')}
+                title="Pure CPU HTML rendering with zero WebGL and zero canvas GPU usage"
+                className={`flex items-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  perfMode === 'nogpu'
+                    ? 'bg-amber-950/80 border-amber-400/60 text-amber-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                }`}
+              >
+                <MonitorOff className="w-3.5 h-3.5" />
+                <span>No GPU Mode: {perfMode === 'nogpu' ? 'ON' : 'OFF'}</span>
               </button>
               <form onSubmit={handleJoinByCode} className="flex items-center gap-2">
                 <input
@@ -384,7 +401,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                       onClick={() => onOpenLevel(lvl, true)}
                       className="relative cursor-pointer overflow-hidden border-b border-slate-800"
                     >
-                      <LevelThumbnail tiles={lvl.tiles} theme={lvl.theme} lowSpec={lowSpec} />
+                      <LevelThumbnail tiles={lvl.tiles} theme={lvl.theme} perfMode={perfMode} />
                       <div className="absolute inset-0 bg-slate-950/0 group-hover:bg-slate-950/25 transition-colors flex items-center justify-center">
                         <span className="opacity-0 group-hover:opacity-100 transition-opacity px-3.5 py-1.5 rounded-lg bg-slate-950/90 text-white text-xs font-semibold flex items-center gap-1.5">
                           <Play className="w-3.5 h-3.5 fill-current text-emerald-400" />
