@@ -37,6 +37,7 @@ function firestoreDocToLevel(id: string, data: Record<string, unknown>): LevelRe
     isPublic: Boolean(data.isPublic),
     allowCollab: Boolean(data.allowCollab),
     requireAllCoins: Boolean(data.requireAllCoins),
+    allowDoubleJump: Boolean(data.allowDoubleJump),
     timeLimitSec: sanitizeTimeLimitSec(data.timeLimitSec),
     tiles: cleanTiles,
     bgTiles: cleanBgTiles,

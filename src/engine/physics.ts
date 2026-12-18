@@ -35,6 +35,7 @@ export interface LocalPlayer {
   onIce: boolean;
   coyoteTimer: number;
   jumpBufferTimer: number;
+  airJumpsUsed: number;
   gravCooldown: number;
   dropThroughTimer: number;
   squashX: number;
@@ -78,6 +79,7 @@ const GRAVITY_ACCEL = 1180;
 const MAX_FALL_SPEED = 640;
 const MOVE_SPEED = 248;
 const JUMP_SPEED = 455;
+const DOUBLE_JUMP_SPEED = 430;
 const SPRING_SPEED = 665;
 
 export function findSpawnPoint(tiles: Record<string, TileCode>): { x: number; y: number } {
@@ -111,6 +113,7 @@ export function createLocalPlayer(tiles: Record<string, TileCode>): LocalPlayer 
     onIce: false,
     coyoteTimer: 0,
     jumpBufferTimer: 0,
+    airJumpsUsed: 0,
     gravCooldown: 0,
     dropThroughTimer: 0,
     squashX: 1,
@@ -149,6 +152,7 @@ export function resetPlayerToStart(player: LocalPlayer, tiles: Record<string, Ti
   player.onIce = false;
   player.coyoteTimer = 0;
   player.jumpBufferTimer = 0;
+  player.airJumpsUsed = 0;
   player.gravCooldown = 0;
   player.dropThroughTimer = 0;
   player.squashX = 1;
@@ -224,6 +228,7 @@ function respawnAtCheckpoint(player: LocalPlayer, particles: Particle[]) {
   player.grounded = false;
   player.coyoteTimer = 0;
   player.jumpBufferTimer = 0;
+  player.airJumpsUsed = 0;
   player.dropThroughTimer = 0;
   player.hitstopTimer = 0.055;
   player.hurtFlashTimer = 0.22;
@@ -244,6 +249,7 @@ export function stepPlayerPhysics(
   springTimers: Map<string, number>,
   options?: {
     requireAllCoins?: boolean;
+    allowDoubleJump?: boolean;
     totalCoins?: number;
     timeLimitSec?: number | null;
     levelWidth?: number;
@@ -357,6 +363,7 @@ export function stepPlayerPhysics(
 
   if (player.grounded) {
     player.coyoteTimer = 0.11;
+    player.airJumpsUsed = 0;
   } else if (player.coyoteTimer > 0) {
     player.coyoteTimer = Math.max(0, player.coyoteTimer - dt);
   }
@@ -407,6 +414,33 @@ export function stepPlayerPhysics(
       '#e2e8f0',
       90,
       3
+    );
+  } else if (
+    options?.allowDoubleJump &&
+    jumpPressed &&
+    !player.grounded &&
+    player.coyoteTimer <= 0 &&
+    player.airJumpsUsed < 1
+  ) {
+    // Mid-air Double Jump (aligned opposite to active gravity direction)
+    if (isVerticalGrav) {
+      player.vy = -player.gravY * DOUBLE_JUMP_SPEED;
+    } else {
+      player.vx = -player.gravX * DOUBLE_JUMP_SPEED;
+    }
+    player.airJumpsUsed += 1;
+    player.jumpBufferTimer = 0;
+    player.squashX = 0.72;
+    player.squashY = 1.32;
+    soundFX.playDoubleJump();
+    spawnParticles(
+      particles,
+      player.x + player.gravX * player.halfW,
+      player.y + player.gravY * player.halfH,
+      10,
+      '#38bdf8',
+      125,
+      3.4
     );
   }
 
@@ -533,6 +567,7 @@ export function stepPlayerPhysics(
             player.vx = -player.gravX * SPRING_SPEED;
           }
           player.grounded = false;
+          player.airJumpsUsed = 0;
           player.squashX = 0.7;
           player.squashY = 1.38;
           events.shakeIntensity = Math.max(events.shakeIntensity, 4);
@@ -586,6 +621,7 @@ export function stepPlayerPhysics(
           player.gravY = targetGY;
           player.gravCooldown = 0.16;
           player.grounded = false;
+          player.airJumpsUsed = 0;
           // Give gentle momentum boost into the new gravity direction
           player.vx = player.vx * 0.65 + targetGX * 120;
           player.vy = player.vy * 0.65 + targetGY * 120;

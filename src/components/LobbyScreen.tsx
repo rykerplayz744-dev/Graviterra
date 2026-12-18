@@ -125,6 +125,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [newIsPublic, setNewIsPublic] = useState(true);
   const [newAllowCollab, setNewAllowCollab] = useState(true);
   const [newRequireAllCoins, setNewRequireAllCoins] = useState(false);
+  const [newAllowDoubleJump, setNewAllowDoubleJump] = useState(false);
   const [newTimeLimitEnabled, setNewTimeLimitEnabled] = useState(false);
   const [newTimeLimitSec, setNewTimeLimitSec] = useState('30');
   const [creating, setCreating] = useState(false);
@@ -365,6 +366,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         isPublic: false,
         allowCollab: false,
         requireAllCoins: newRequireAllCoins,
+        allowDoubleJump: newAllowDoubleJump,
         timeLimitSec: cleanTimeLimit,
         tiles: tpl.createTiles(),
         bgTiles: {},
@@ -393,6 +395,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         isPublic: newIsPublic,
         allowCollab: newAllowCollab,
         requireAllCoins: newRequireAllCoins,
+        allowDoubleJump: newAllowDoubleJump,
         timeLimitSec: cleanTimeLimit,
         tiles: tpl.createTiles(),
       });
@@ -792,6 +795,12 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                               </span>
                             </>
                           )}
+                          {lvl.allowDoubleJump && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-sky-300">Double jump</span>
+                            </>
+                          )}
                           {lvl.timeLimitSec != null && lvl.timeLimitSec > 0 && (
                             <>
                               <span aria-hidden="true">·</span>
@@ -1045,6 +1054,23 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                     </div>
                     <div className="text-[11px] text-slate-400">
                       Goal stays locked until every Star Coin in the level is collected
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newAllowDoubleJump}
+                    onChange={(e) => setNewAllowDoubleJump(e.target.checked)}
+                    className="accent-sky-400 w-4 h-4"
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-white">
+                      Enable Double Jump
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Players can jump a second time in mid-air across any gravity direction
                     </div>
                   </div>
                 </label>

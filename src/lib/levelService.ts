@@ -271,6 +271,7 @@ interface SupabaseLevelRow {
   is_public: boolean;
   allow_collab: boolean;
   require_all_coins: boolean;
+  allow_double_jump?: boolean;
   time_limit_sec: number | null;
   tiles: Record<string, TileCode> | null;
   bg_tiles: Record<string, BgTileCode> | null;
@@ -297,6 +298,7 @@ function rowToLevel(row: SupabaseLevelRow): LevelRecord {
     isPublic: Boolean(row.is_public),
     allowCollab: Boolean(row.allow_collab),
     requireAllCoins: Boolean(row.require_all_coins),
+    allowDoubleJump: Boolean(row.allow_double_jump),
     timeLimitSec: sanitizeTimeLimitSec(row.time_limit_sec),
     tiles: cleanTiles,
     bgTiles: cleanBgTiles,
@@ -441,6 +443,7 @@ export async function createNewLevel(params: {
   isPublic: boolean;
   allowCollab: boolean;
   requireAllCoins?: boolean;
+  allowDoubleJump?: boolean;
   timeLimitSec?: number | null;
   tiles: Record<string, TileCode>;
   bgTiles?: Record<string, BgTileCode>;
@@ -452,28 +455,50 @@ export async function createNewLevel(params: {
   const cleanTiles = sanitizeTilesMap(params.tiles, cleanWidth);
   const cleanBgTiles = sanitizeBgTilesMap(params.bgTiles, cleanWidth, cleanTiles);
   const requireAllCoins = Boolean(params.requireAllCoins);
+  const allowDoubleJump = Boolean(params.allowDoubleJump);
   const timeLimitSec = sanitizeTimeLimitSec(params.timeLimitSec);
 
-  const { data, error } = await supabase
+  const insertPayload: Record<string, unknown> = {
+    id,
+    title: cleanTitle,
+    theme: cleanTheme,
+    width: cleanWidth,
+    height: LEVEL_HEIGHT,
+    owner_id: params.owner.uid,
+    owner_name: sanitizeUsername(params.owner.username),
+    is_public: params.isPublic,
+    allow_collab: params.allowCollab,
+    require_all_coins: requireAllCoins,
+    allow_double_jump: allowDoubleJump,
+    time_limit_sec: timeLimitSec,
+    tiles: cleanTiles,
+    bg_tiles: cleanBgTiles,
+    play_count: 0,
+  };
+
+  let { data, error } = await supabase
     .from('levels')
-    .insert({
-      id,
-      title: cleanTitle,
-      theme: cleanTheme,
-      width: cleanWidth,
-      height: LEVEL_HEIGHT,
-      owner_id: params.owner.uid,
-      owner_name: sanitizeUsername(params.owner.username),
-      is_public: params.isPublic,
-      allow_collab: params.allowCollab,
-      require_all_coins: requireAllCoins,
-      time_limit_sec: timeLimitSec,
-      tiles: cleanTiles,
-      bg_tiles: cleanBgTiles,
-      play_count: 0,
-    })
+    .insert(insertPayload)
     .select('*')
     .single();
+
+  if (error && isMissingDoubleJumpColumnError(error)) {
+    if (!allowDoubleJump) {
+      const { allow_double_jump: _omit, ...fallbackPayload } = insertPayload;
+      void _omit;
+      const retry = await supabase
+        .from('levels')
+        .insert(fallbackPayload)
+        .select('*')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    } else {
+      throw new Error(
+        'Database needs the allow_double_jump column. Run in Supabase SQL Editor: alter table public.levels add column if not exists allow_double_jump boolean not null default false;'
+      );
+    }
+  }
 
   if (error) {
     throw new Error(formatSupabaseError(error, 'Could not create level.'));
@@ -528,7 +553,7 @@ export async function importLevelsToSupabase(
       }
 
       const finalId = existing ? generateLevelId() : id;
-      const { error } = await supabase.from('levels').insert({
+      const importRow: Record<string, unknown> = {
         id: finalId,
         title: sanitizeTitle(raw.title),
         theme: sanitizeTheme(raw.theme),
@@ -539,6 +564,7 @@ export async function importLevelsToSupabase(
         is_public: Boolean(raw.isPublic),
         allow_collab: Boolean(raw.allowCollab),
         require_all_coins: Boolean(raw.requireAllCoins),
+        allow_double_jump: Boolean(raw.allowDoubleJump),
         time_limit_sec: sanitizeTimeLimitSec(raw.timeLimitSec),
         tiles: cleanTiles,
         bg_tiles: cleanBgTiles,
@@ -549,7 +575,14 @@ export async function importLevelsToSupabase(
           bestMs !== null && typeof raw.bestTimePlayerName === 'string'
             ? sanitizeUsername(raw.bestTimePlayerName)
             : null,
-      });
+      };
+      let { error } = await supabase.from('levels').insert(importRow);
+      if (error && isMissingDoubleJumpColumnError(error)) {
+        const { allow_double_jump: _omit, ...fallbackImportRow } = importRow;
+        void _omit;
+        const retry = await supabase.from('levels').insert(fallbackImportRow);
+        error = retry.error;
+      }
 
       if (error) {
         failed += 1;
@@ -601,6 +634,13 @@ export async function saveLevelTiles(
   }
 }
 
+function isMissingDoubleJumpColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string; details?: string };
+  const msg = `${e.message ?? ''} ${e.details ?? ''}`.toLowerCase();
+  return (e.code === 'PGRST204' || e.code === '42703') && msg.includes('allow_double_jump');
+}
+
 export async function updateLevelSettings(
   levelId: string,
   updates: {
@@ -610,12 +650,14 @@ export async function updateLevelSettings(
     isPublic: boolean;
     allowCollab: boolean;
     requireAllCoins: boolean;
+    allowDoubleJump: boolean;
     timeLimitSec: number | null;
     tiles?: Record<string, TileCode>;
     bgTiles?: Record<string, BgTileCode>;
   }
 ): Promise<void> {
   const cleanWidth = sanitizeLevelWidth(updates.width);
+  const allowDoubleJump = Boolean(updates.allowDoubleJump);
   const payload: Record<string, unknown> = {
     title: sanitizeTitle(updates.title),
     theme: sanitizeTheme(updates.theme),
@@ -623,6 +665,7 @@ export async function updateLevelSettings(
     is_public: updates.isPublic,
     allow_collab: updates.allowCollab,
     require_all_coins: Boolean(updates.requireAllCoins),
+    allow_double_jump: allowDoubleJump,
     time_limit_sec: sanitizeTimeLimitSec(updates.timeLimitSec),
     best_time_ms: null,
     best_time_player_id: null,
@@ -639,7 +682,19 @@ export async function updateLevelSettings(
     payload.bg_tiles = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedFg);
   }
 
-  const { error } = await supabase.from('levels').update(payload).eq('id', levelId);
+  let { error } = await supabase.from('levels').update(payload).eq('id', levelId);
+  if (error && isMissingDoubleJumpColumnError(error)) {
+    if (!allowDoubleJump) {
+      const { allow_double_jump: _omit, ...fallbackPayload } = payload;
+      void _omit;
+      const retry = await supabase.from('levels').update(fallbackPayload).eq('id', levelId);
+      error = retry.error;
+    } else {
+      throw new Error(
+        'Database needs the allow_double_jump column. Run in Supabase SQL Editor: alter table public.levels add column if not exists allow_double_jump boolean not null default false;'
+      );
+    }
+  }
   if (error) {
     throw new Error(formatSupabaseError(error, 'Could not update level settings.'));
   }

@@ -348,6 +348,7 @@ export interface LevelRecord {
   isPublic: boolean;
   allowCollab: boolean;
   requireAllCoins?: boolean;
+  allowDoubleJump?: boolean;
   timeLimitSec?: number | null;
   tiles: Record<string, TileCode>;
   bgTiles: Record<string, BgTileCode>;

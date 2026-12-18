@@ -44,6 +44,7 @@ create table if not exists public.levels (
   is_public boolean not null default true,
   allow_collab boolean not null default true,
   require_all_coins boolean not null default false,
+  allow_double_jump boolean not null default false,
   time_limit_sec integer null check (time_limit_sec is null or (time_limit_sec between 5 and 3600)),
   tiles jsonb not null default '{}'::jsonb,
   bg_tiles jsonb not null default '{}'::jsonb,
@@ -110,6 +111,7 @@ begin
       or new.is_public <> old.is_public
       or new.allow_collab <> old.allow_collab
       or new.require_all_coins <> old.require_all_coins
+      or new.allow_double_jump <> old.allow_double_jump
       or new.time_limit_sec is distinct from old.time_limit_sec
       or new.created_at <> old.created_at
     then

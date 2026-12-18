@@ -162,6 +162,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const [editRequireAllCoins, setEditRequireAllCoins] = useState(
     Boolean(initialLevel.requireAllCoins)
   );
+  const [editAllowDoubleJump, setEditAllowDoubleJump] = useState(
+    Boolean(initialLevel.allowDoubleJump)
+  );
   const [editTimeLimitEnabled, setEditTimeLimitEnabled] = useState(
     initialLevel.timeLimitSec != null && initialLevel.timeLimitSec > 0
   );
@@ -205,6 +208,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     Object.values(initialLevel.tiles).filter((c) => c === 'c').length
   );
   const requireAllCoinsRef = useRef<boolean>(Boolean(initialLevel.requireAllCoins));
+  const allowDoubleJumpRef = useRef<boolean>(Boolean(initialLevel.allowDoubleJump));
   const timeLimitSecRef = useRef<number | null>(initialLevel.timeLimitSec ?? null);
   const levelWidthRef = useRef<number>(sanitizeLevelWidth(initialLevel.width));
   const themeRef = useRef<LevelTheme>(initialLevel.theme);
@@ -286,6 +290,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   useEffect(() => {
     requireAllCoinsRef.current = Boolean(levelMeta.requireAllCoins);
   }, [levelMeta.requireAllCoins]);
+  useEffect(() => {
+    allowDoubleJumpRef.current = Boolean(levelMeta.allowDoubleJump);
+  }, [levelMeta.allowDoubleJump]);
   useEffect(() => {
     timeLimitSecRef.current = levelMeta.timeLimitSec ?? null;
   }, [levelMeta.timeLimitSec]);
@@ -803,6 +810,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           isPublic: editPublic,
           allowCollab: editCollab,
           requireAllCoins: editRequireAllCoins,
+          allowDoubleJump: editAllowDoubleJump,
           timeLimitSec: nextTimeLimit,
           ...(shrinking ? { tiles: tilesRef.current, bgTiles: bgTilesRef.current } : {}),
         });
@@ -823,6 +831,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           isPublic: editPublic,
           allowCollab: editCollab,
           requireAllCoins: editRequireAllCoins,
+          allowDoubleJump: editAllowDoubleJump,
           timeLimitSec: nextTimeLimit,
           ...(shrinking
             ? { tiles: { ...tilesRef.current }, bgTiles: { ...bgTilesRef.current } }
@@ -1181,6 +1190,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             springTimersRef.current,
             {
               requireAllCoins: requireAllCoinsRef.current,
+              allowDoubleJump: allowDoubleJumpRef.current,
               totalCoins: totalCoinsRef.current,
               timeLimitSec: timeLimitSecRef.current,
               levelWidth: levelWidthRef.current,
@@ -1551,6 +1561,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           springTimersRef.current,
           {
             requireAllCoins: requireAllCoinsRef.current,
+            allowDoubleJump: allowDoubleJumpRef.current,
             totalCoins: totalCoinsRef.current,
             timeLimitSec: timeLimitSecRef.current,
             levelWidth: levelWidthRef.current,
@@ -2369,6 +2380,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   setEditPublic(levelMeta.isPublic);
                   setEditCollab(levelMeta.allowCollab);
                   setEditRequireAllCoins(Boolean(levelMeta.requireAllCoins));
+                  setEditAllowDoubleJump(Boolean(levelMeta.allowDoubleJump));
                   setEditTimeLimitEnabled(
                     levelMeta.timeLimitSec != null && levelMeta.timeLimitSec > 0
                   );
@@ -2803,6 +2815,23 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                     </div>
                     <div className="text-[11px] text-slate-400">
                       Players must collect every Star Coin to unlock the Goal
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editAllowDoubleJump}
+                    onChange={(e) => setEditAllowDoubleJump(e.target.checked)}
+                    className="accent-sky-400 w-4 h-4"
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-white">
+                      Enable Double Jump
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Players can jump a second time in mid-air across any gravity direction
                     </div>
                   </div>
                 </label>

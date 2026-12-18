@@ -64,6 +64,11 @@ class SoundSynth {
     this.tone(480, 740, 0.09, 'sine', 0.06, 0.02);
   }
 
+  public playDoubleJump() {
+    this.tone(360, 780, 0.12, 'triangle', 0.12);
+    this.tone(640, 1080, 0.11, 'sine', 0.08, 0.025);
+  }
+
   public playLand(intensity = 1) {
     const vol = Math.min(0.14, 0.05 + intensity * 0.05);
     this.tone(135, 62, 0.075, 'sine', vol);
