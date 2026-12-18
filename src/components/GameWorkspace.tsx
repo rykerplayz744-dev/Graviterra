@@ -124,6 +124,7 @@ const THEME_OPTIONS: Array<{ id: LevelTheme; label: string }> = [
   { id: 'alpine', label: 'Alpine' },
 ];
 const LEVEL_LENGTH_PRESETS = [32, 64, 128, 192, 256];
+const CAMERA_ZOOM = 1.5;
 
 export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   initialLevel,
@@ -225,8 +226,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const undoStackRef = useRef<Array<{ x: number; y: number; layer: 'fg' | 'bg'; prev: AnyTileCode | null }>>([]);
 
   const cameraRef = useRef({
-    x: Math.max(0, findSpawnPoint(initialLevel.tiles).x - 360),
-    y: Math.max(0, findSpawnPoint(initialLevel.tiles).y - 260),
+    x: Math.max(0, findSpawnPoint(initialLevel.tiles).x - 240),
+    y: Math.max(0, findSpawnPoint(initialLevel.tiles).y - 180),
     shake: 0,
   });
 
@@ -1503,6 +1504,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       const w = logicalW;
       const h = logicalH;
+      const viewW = w / CAMERA_ZOOM;
+      const viewH = h / CAMERA_ZOOM;
       const worldW = levelWidthRef.current * TILE_SIZE;
       const worldH = LEVEL_HEIGHT * TILE_SIZE;
       const cam = cameraRef.current;
@@ -1570,10 +1573,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
 
         // Smooth predictive camera tracking
-        const lookAheadX = player.vx * 0.18;
-        const lookAheadY = player.vy * 0.1;
-        const targetCamX = Math.max(0, Math.min(worldW - w, player.x + lookAheadX - w * 0.5));
-        const targetCamY = Math.max(0, Math.min(worldH - h, player.y + lookAheadY - h * 0.5));
+        const lookAheadX = player.vx * 0.16;
+        const lookAheadY = player.vy * 0.09;
+        const targetCamX = Math.max(
+          0,
+          Math.min(Math.max(0, worldW - viewW), player.x + lookAheadX - viewW * 0.5)
+        );
+        const targetCamY = Math.max(
+          0,
+          Math.min(Math.max(0, worldH - viewH), player.y + lookAheadY - viewH * 0.5)
+        );
         cam.x += (targetCamX - cam.x) * Math.min(1, dt * 7.5);
         cam.y += (targetCamY - cam.y) * Math.min(1, dt * 7.5);
 
@@ -1594,13 +1603,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       } else {
         // Build Mode: smooth camera panning with WASD / Arrow keys
         jumpJustPressedRef.current = false;
-        const panSpeed = 460;
+        const panSpeed = 460 / CAMERA_ZOOM;
         if (held.has('a') || held.has('arrowleft')) cam.x -= panSpeed * dt;
         if (held.has('d') || held.has('arrowright')) cam.x += panSpeed * dt;
         if (held.has('w') || held.has('arrowup')) cam.y -= panSpeed * dt;
         if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
-        cam.x = Math.max(-64, Math.min(Math.max(0, worldW - w + 64), cam.x));
-        cam.y = Math.max(-64, Math.min(Math.max(0, worldH - h + 64), cam.y));
+        cam.x = Math.max(-64, Math.min(Math.max(0, worldW - viewW + 64), cam.x));
+        cam.y = Math.max(-64, Math.min(Math.max(0, worldH - viewH + 64), cam.y));
 
         // Update particles in build mode too
         for (let i = particlesRef.current.length - 1; i >= 0; i--) {
@@ -1641,13 +1650,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       drawParallaxBackdrop(ctx, w, h, cam.x, cam.y, themeRef.current, elapsedTime, lowSpec);
 
       ctx.save();
-      ctx.translate(-Math.round(cam.x + shakeX), -Math.round(cam.y + shakeY));
+      ctx.scale(CAMERA_ZOOM, CAMERA_ZOOM);
+      const snappedCamX = Math.round((cam.x + shakeX) * CAMERA_ZOOM) / CAMERA_ZOOM;
+      const snappedCamY = Math.round((cam.y + shakeY) * CAMERA_ZOOM) / CAMERA_ZOOM;
+      ctx.translate(-snappedCamX, -snappedCamY);
 
       // Compute visible tile viewport bounds
       const minVisX = Math.max(0, Math.floor(cam.x / TILE_SIZE) - 1);
-      const maxVisX = Math.min(levelWidthRef.current - 1, Math.ceil((cam.x + w) / TILE_SIZE) + 1);
+      const maxVisX = Math.min(levelWidthRef.current - 1, Math.ceil((cam.x + viewW) / TILE_SIZE) + 1);
       const minVisY = Math.max(0, Math.floor(cam.y / TILE_SIZE) - 1);
-      const maxVisY = Math.min(LEVEL_HEIGHT - 1, Math.ceil((cam.y + h) / TILE_SIZE) + 1);
+      const maxVisY = Math.min(LEVEL_HEIGHT - 1, Math.ceil((cam.y + viewH) / TILE_SIZE) + 1);
 
       // Pass 1: Draw visible Background Wall blocks behind editor grid, foreground tiles, and players
       for (let ty = minVisY; ty <= maxVisY; ty++) {
@@ -1679,9 +1691,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         ctx.strokeStyle = pal.gridColor;
         ctx.lineWidth = 1;
         const startCol = Math.max(0, Math.floor(cam.x / TILE_SIZE));
-        const endCol = Math.min(levelWidthRef.current, Math.ceil((cam.x + w) / TILE_SIZE));
+        const endCol = Math.min(levelWidthRef.current, Math.ceil((cam.x + viewW) / TILE_SIZE));
         const startRow = Math.max(0, Math.floor(cam.y / TILE_SIZE));
-        const endRow = Math.min(LEVEL_HEIGHT, Math.ceil((cam.y + h) / TILE_SIZE));
+        const endRow = Math.min(LEVEL_HEIGHT, Math.ceil((cam.y + viewH) / TILE_SIZE));
 
         ctx.beginPath();
         for (let c = startCol; c <= endCol; c++) {
@@ -1925,10 +1937,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const surface = noGpu ? noGpuViewportRef.current : displayCanvasRef.current;
     if (!surface) return null;
     const rect = surface.getBoundingClientRect();
+    const zoom = noGpu ? 1 : CAMERA_ZOOM;
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const wx = sx + cameraRef.current.x;
-    const wy = sy + cameraRef.current.y;
+    const wx = sx / zoom + cameraRef.current.x;
+    const wy = sy / zoom + cameraRef.current.y;
     const tx = Math.floor(wx / TILE_SIZE);
     const ty = Math.floor(wy / TILE_SIZE);
     if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= LEVEL_HEIGHT) return null;
@@ -1970,12 +1983,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     hoverTileRef.current = tile;
 
     if (ps.panning) {
+      const zoom = noGpu ? 1 : CAMERA_ZOOM;
       const dx = e.clientX - ps.lastMouseX;
       const dy = e.clientY - ps.lastMouseY;
       ps.lastMouseX = e.clientX;
       ps.lastMouseY = e.clientY;
-      cameraRef.current.x -= dx;
-      cameraRef.current.y -= dy;
+      cameraRef.current.x -= dx / zoom;
+      cameraRef.current.y -= dy / zoom;
       return;
     }
 

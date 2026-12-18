@@ -278,8 +278,14 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         return;
       }
       const summary = await importLevelsToSupabase(profile, result.levels);
+      if (summary.imported > 0) {
+        onProfileUpdate({
+          ...profile,
+          levelsCreated: profile.levelsCreated + summary.imported,
+        });
+      }
       setImportStatus(
-        `Imported ${summary.imported} level${summary.imported === 1 ? '' : 's'} into Supabase${
+        `Imported ${summary.imported} level${summary.imported === 1 ? '' : 's'} into Supabase under your account (${profile.username})${
           summary.skipped > 0 ? ` (${summary.skipped} already existed)` : ''
         }${summary.failed > 0 ? ` (${summary.failed} skipped due to errors)` : ''}!`
       );
@@ -317,8 +323,14 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         return;
       }
       const summary = await importLevelsToSupabase(profile, cached);
+      if (summary.imported > 0) {
+        onProfileUpdate({
+          ...profile,
+          levelsCreated: profile.levelsCreated + summary.imported,
+        });
+      }
       setImportStatus(
-        `Copied ${summary.imported} cached level${summary.imported === 1 ? '' : 's'} into Supabase${
+        `Copied ${summary.imported} cached level${summary.imported === 1 ? '' : 's'} into Supabase under your account (${profile.username})${
           summary.skipped > 0 ? ` (${summary.skipped} already existed)` : ''
         }!`
       );
@@ -1213,8 +1225,9 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
             <p className="text-xs text-slate-300 leading-relaxed">
               Copy all your existing Graviterra levels (blocks, background walls, themes, settings,
-              and fastest clear records) from Firebase into your new Supabase database. Re-running
-              import skips duplicates automatically.
+              and fastest clear records) from Firebase into Supabase. Every imported level is
+              automatically owned by <strong className="text-white">{profile.username}</strong> so
+              you have full edit, settings, and delete control.
             </p>
 
             <div className="space-y-3">

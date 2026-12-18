@@ -10,11 +10,11 @@ const VERTEX_SHADER = `
 `;
 
 /**
- * Subtle yet clearly noticeable retro pixel-grid post-processing shader on top of
+ * Ultra-subtle retro pixel-grid post-processing shader on top of
  * smooth 60fps rendered gameplay:
- * - Quantizes sampling to a virtual pixel grid (e.g. 2.4px in Subtle mode, 3.6px in Crisp mode)
- * - Adds gentle tactile sub-pixel grid micro-definition and warm subtle color cohesion
- * - Keeps motion buttery smooth while giving all smooth art/animations cohesive pixel charm
+ * - Gently quantizes sampling to a fine virtual pixel grid (~1.65px in Subtle mode, ~2.25px in Crisp mode)
+ * - Blends subtly with smooth source art and adds whisper-light pixel micro-definition
+ * - Keeps motion buttery smooth while giving all smooth art/animations delicate pixel charm
  */
 const FRAGMENT_SHADER = `
   precision mediump float;
@@ -40,29 +40,33 @@ const FRAGMENT_SHADER = `
     vec2 cellIndex = floor(gridCoord);
     vec2 cellFract = fract(gridCoord);
 
-    // Sample center of quantized virtual pixel
+    // Sample center of quantized virtual pixel alongside smooth source
     vec2 snappedUv = (cellIndex + 0.5) / pixelCount;
     vec4 color = texture2D(uTexture, snappedUv);
+    vec3 rawColor = texture2D(uTexture, vUv).rgb;
 
-    // Subtle crisp edge enhancement from neighbors for painterly pixel pop
+    // Very subtle edge definition from neighbors
     vec2 texel = 1.0 / pixelCount;
     vec3 nL = texture2D(uTexture, snappedUv - vec2(texel.x, 0.0)).rgb;
     vec3 nR = texture2D(uTexture, snappedUv + vec2(texel.x, 0.0)).rgb;
     vec3 nU = texture2D(uTexture, snappedUv - vec2(0.0, texel.y)).rgb;
     vec3 nD = texture2D(uTexture, snappedUv + vec2(0.0, texel.y)).rgb;
     vec3 avgNeighbor = (nL + nR + nU + nD) * 0.25;
-    vec3 sharpened = color.rgb + (color.rgb - avgNeighbor) * 0.14;
+    vec3 sharpened = color.rgb + (color.rgb - avgNeighbor) * 0.07;
 
-    // Micro Bayer dither & subtle color quantization (44 steps per channel)
-    float dither = bayer2(cellIndex) * (1.0 / 52.0);
-    vec3 quantized = floor((sharpened + dither) * 44.0 + 0.5) / 44.0;
+    // Fine micro Bayer dither & light color quantization (88 steps per channel)
+    float dither = bayer2(cellIndex) * (1.0 / 104.0);
+    vec3 quantized = floor((sharpened + dither) * 88.0 + 0.5) / 88.0;
 
-    // Gentle pixel cell bevel/grid micro-texture so the pixel shader reads clearly
+    // Blend gently with the smooth sample for a 2x subtler pixel sheen
+    vec3 blended = mix(rawColor, quantized, 0.55);
+
+    // Whisper-light pixel cell micro-texture
     float edgeX = smoothstep(0.0, 0.12, cellFract.x) * (1.0 - smoothstep(0.88, 1.0, cellFract.x));
     float edgeY = smoothstep(0.0, 0.12, cellFract.y) * (1.0 - smoothstep(0.88, 1.0, cellFract.y));
-    float cellMask = mix(1.0 - uGridStrength, 1.0 + uGridStrength * 0.28, edgeX * edgeY);
+    float cellMask = mix(1.0 - uGridStrength, 1.0 + uGridStrength * 0.25, edgeX * edgeY);
 
-    vec3 finalRgb = clamp(quantized * cellMask, 0.0, 1.0);
+    vec3 finalRgb = clamp(blended * cellMask, 0.0, 1.0);
     gl_FragColor = vec4(finalRgb, 1.0);
   }
 `;
@@ -160,8 +164,8 @@ export class PixelShaderCompositor {
     const h = this.targetCanvas.height;
     if (w <= 0 || h <= 0) return;
 
-    const pixelSize = mode === 'crisp' ? 3.5 : mode === 'subtle' ? 2.35 : 1.0;
-    const gridStrength = mode === 'crisp' ? 0.085 : mode === 'subtle' ? 0.055 : 0.0;
+    const pixelSize = mode === 'crisp' ? 2.25 : mode === 'subtle' ? 1.65 : 1.0;
+    const gridStrength = mode === 'crisp' ? 0.042 : mode === 'subtle' ? 0.027 : 0.0;
 
     if (this.gl && this.program && this.texture) {
       const gl = this.gl;

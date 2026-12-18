@@ -561,6 +561,16 @@ export async function importLevelsToSupabase(
     }
   }
 
+  if (imported > 0) {
+    void supabase
+      .from('profiles')
+      .update({
+        levels_created: owner.levelsCreated + imported,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', owner.uid);
+  }
+
   return { imported, skipped, failed };
 }
 
