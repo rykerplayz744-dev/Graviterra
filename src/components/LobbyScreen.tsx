@@ -5,6 +5,7 @@ import {
   LevelRecord,
   LevelTheme,
   PlayerProfile,
+  formatClearTime,
 } from '../types/game';
 import { LEVEL_TEMPLATES } from '../data/starterLevels';
 import { auth } from '../lib/firebase';
@@ -21,6 +22,7 @@ import { GraviterraLogo } from './GraviterraLogo';
 import { LevelThumbnail } from './LevelThumbnail';
 import {
   Check,
+  Coins,
   Cpu,
   Loader2,
   LogOut,
@@ -29,6 +31,7 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  Trophy,
   User,
   Users,
   X,
@@ -75,6 +78,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [newTemplateId, setNewTemplateId] = useState<string>(LEVEL_TEMPLATES[0].id);
   const [newIsPublic, setNewIsPublic] = useState(true);
   const [newAllowCollab, setNewAllowCollab] = useState(true);
+  const [newRequireAllCoins, setNewRequireAllCoins] = useState(false);
   const [creating, setCreating] = useState(false);
 
   // Profile modal state
@@ -134,6 +138,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         theme: newTheme,
         isPublic: newIsPublic,
         allowCollab: newAllowCollab,
+        requireAllCoins: newRequireAllCoins,
         tiles: tpl.createTiles(),
       });
       onProfileUpdate({
@@ -431,6 +436,36 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                           <span>{tileCount} blocks</span>
                           <span aria-hidden="true">·</span>
                           <span>{lvl.allowCollab ? 'Collab open' : 'Play only'}</span>
+                          {lvl.requireAllCoins && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="inline-flex items-center gap-1 text-amber-300">
+                                <Coins className="w-3 h-3" />
+                                All coins
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <div className="pt-1 text-xs font-mono-num flex items-center gap-1.5">
+                          <Trophy
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              lvl.bestTimeMs != null ? 'text-amber-400' : 'text-slate-600'
+                            }`}
+                          />
+                          {lvl.bestTimeMs != null ? (
+                            <span className="text-slate-300 truncate">
+                              Fastest:{' '}
+                              <span className="text-amber-300 font-semibold">
+                                {formatClearTime(lvl.bestTimeMs)}
+                              </span>{' '}
+                              by{' '}
+                              <span className="text-white font-semibold">
+                                {lvl.bestTimePlayerName || 'Explorer'}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">No fastest clear yet</span>
+                          )}
                         </div>
                       </div>
 
@@ -551,30 +586,49 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-col sm:flex-row gap-3 pt-1">
-                <label className="flex-1 flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={newIsPublic}
-                    onChange={(e) => setNewIsPublic(e.target.checked)}
-                    className="accent-emerald-400 w-4 h-4"
-                  />
-                  <div>
-                    <div className="text-xs font-semibold text-white">Public on Server</div>
-                    <div className="text-[11px] text-slate-400">List in shared lobby</div>
-                  </div>
-                </label>
+              <div className="space-y-2.5 pt-1">
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <label className="flex-1 flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newIsPublic}
+                      onChange={(e) => setNewIsPublic(e.target.checked)}
+                      className="accent-emerald-400 w-4 h-4"
+                    />
+                    <div>
+                      <div className="text-xs font-semibold text-white">Public on Server</div>
+                      <div className="text-[11px] text-slate-400">List in shared lobby</div>
+                    </div>
+                  </label>
 
-                <label className="flex-1 flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <label className="flex-1 flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newAllowCollab}
+                      onChange={(e) => setNewAllowCollab(e.target.checked)}
+                      className="accent-emerald-400 w-4 h-4"
+                    />
+                    <div>
+                      <div className="text-xs font-semibold text-white">Collaborative Build</div>
+                      <div className="text-[11px] text-slate-400">Others can place blocks</div>
+                    </div>
+                  </label>
+                </div>
+
+                <label className="flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={newAllowCollab}
-                    onChange={(e) => setNewAllowCollab(e.target.checked)}
-                    className="accent-emerald-400 w-4 h-4"
+                    checked={newRequireAllCoins}
+                    onChange={(e) => setNewRequireAllCoins(e.target.checked)}
+                    className="accent-amber-400 w-4 h-4"
                   />
                   <div>
-                    <div className="text-xs font-semibold text-white">Collaborative Build</div>
-                    <div className="text-[11px] text-slate-400">Others can place blocks</div>
+                    <div className="text-xs font-semibold text-white">
+                      Require All Coins to Finish
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Goal stays locked until every Star Coin in the level is collected
+                    </div>
                   </div>
                 </label>
               </div>

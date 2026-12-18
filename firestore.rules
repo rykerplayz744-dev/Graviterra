@@ -71,8 +71,10 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'title', 'theme', 'width', 'height',
-          'ownerId', 'ownerName', 'isPublic', 'allowCollab',
-          'tiles', 'playCount', 'createdAt', 'updatedAt'
+          'ownerId', 'ownerName', 'isPublic', 'allowCollab', 'requireAllCoins',
+          'tiles', 'playCount',
+          'bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName',
+          'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == levelId && data.id.size() <= 64 && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 60
@@ -83,8 +85,12 @@ service cloud.firestore {
         && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 24
         && data.isPublic is bool
         && data.allowCollab is bool
+        && (!('requireAllCoins' in data) || data.requireAllCoins is bool)
         && data.tiles is map && data.tiles.size() <= 1600
         && data.playCount is int && data.playCount >= 0 && data.playCount <= 10000000
+        && (!('bestTimeMs' in data) || data.bestTimeMs == null || (data.bestTimeMs is int && data.bestTimeMs >= 100 && data.bestTimeMs <= 36000000))
+        && (!('bestTimePlayerId' in data) || data.bestTimePlayerId == null || isValidId(data.bestTimePlayerId))
+        && (!('bestTimePlayerName' in data) || data.bestTimePlayerName == null || (data.bestTimePlayerName is string && data.bestTimePlayerName.size() >= 1 && data.bestTimePlayerName.size() <= 24))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -163,6 +169,9 @@ service cloud.firestore {
         && isValidLevel(incoming(), levelId)
         && incoming().ownerId == request.auth.uid
         && incoming().playCount == 0
+        && (!('bestTimeMs' in incoming()) || incoming().bestTimeMs == null)
+        && (!('bestTimePlayerId' in incoming()) || incoming().bestTimePlayerId == null)
+        && (!('bestTimePlayerName' in incoming()) || incoming().bestTimePlayerName == null)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -180,7 +189,7 @@ service cloud.firestore {
           // Action 1: Owner updates settings or tiles
           (
             existing().ownerId == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'theme', 'isPublic', 'allowCollab', 'tiles', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'theme', 'isPublic', 'allowCollab', 'requireAllCoins', 'tiles', 'updatedAt'])
           )
           ||
           // Action 2: Verified collaborator edits tiles on public collaborative level
@@ -195,6 +204,25 @@ service cloud.firestore {
             existing().isPublic == true
             && incoming().diff(existing()).affectedKeys().hasOnly(['playCount', 'updatedAt'])
             && incoming().playCount == existing().playCount + 1
+          )
+          ||
+          // Action 4: Verified player claims a strictly faster clear time record
+          (
+            (existing().isPublic == true || existing().ownerId == request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName', 'updatedAt'])
+            && incoming().bestTimeMs is int
+            && incoming().bestTimeMs >= 100
+            && incoming().bestTimeMs <= 36000000
+            && incoming().bestTimePlayerId is string
+            && incoming().bestTimePlayerId == request.auth.uid
+            && incoming().bestTimePlayerName is string
+            && incoming().bestTimePlayerName.size() >= 1
+            && incoming().bestTimePlayerName.size() <= 24
+            && (
+              !('bestTimeMs' in existing())
+              || existing().bestTimeMs == null
+              || incoming().bestTimeMs < existing().bestTimeMs
+            )
           )
         );
 

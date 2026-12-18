@@ -14,6 +14,7 @@ import {
   TILE_SIZE,
   TileCode,
   TilePatch,
+  formatClearTime,
   parseTileKey,
   tileKey,
 } from '../types/game';
@@ -38,6 +39,7 @@ import { soundFX } from '../engine/sound';
 import {
   incrementLevelPlays,
   saveLevelTiles,
+  submitFastestClear,
   subscribeToLevelDocument,
   updateLevelSettings,
 } from '../lib/levelService';
@@ -58,12 +60,14 @@ import {
   Check,
   Eraser,
   Hammer,
+  Lock,
   Play,
   RotateCcw,
   Save,
   Settings,
   Share2,
   Sparkles,
+  Trophy,
   Undo2,
   Users,
   Volume2,
@@ -130,7 +134,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const [editTheme, setEditTheme] = useState<LevelTheme>(initialLevel.theme);
   const [editPublic, setEditPublic] = useState(initialLevel.isPublic);
   const [editCollab, setEditCollab] = useState(initialLevel.allowCollab);
+  const [editRequireAllCoins, setEditRequireAllCoins] = useState(
+    Boolean(initialLevel.requireAllCoins)
+  );
   const [savingSettings, setSavingSettings] = useState(false);
+  const [newRecordAchieved, setNewRecordAchieved] = useState(false);
 
   const [hud, setHud] = useState<HudTelemetry>({
     runTime: 0,
@@ -158,11 +166,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const tileVersionRef = useRef<number>(1);
 
   const tilesRef = useRef<Record<string, TileCode>>({ ...initialLevel.tiles });
+  const totalCoinsRef = useRef<number>(
+    Object.values(initialLevel.tiles).filter((c) => c === 'c').length
+  );
+  const requireAllCoinsRef = useRef<boolean>(Boolean(initialLevel.requireAllCoins));
   const themeRef = useRef<LevelTheme>(initialLevel.theme);
   const modeRef = useRef<PlayMode>(mode);
   const selectedToolRef = useRef<EditorTool>(selectedTool);
   const shaderModeRef = useRef<ShaderMode>(shaderMode);
   const canEditRef = useRef<boolean>(canEdit);
+  const lastGoalLockedNoticeRef = useRef<number>(0);
 
   const playerRef = useRef<LocalPlayer>(createLocalPlayer(initialLevel.tiles));
   const remotePlayersRef = useRef<Map<string, RemotePlayer>>(new Map());
@@ -220,6 +233,17 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   useEffect(() => {
     themeRef.current = levelMeta.theme;
   }, [levelMeta.theme]);
+  useEffect(() => {
+    requireAllCoinsRef.current = Boolean(levelMeta.requireAllCoins);
+  }, [levelMeta.requireAllCoins]);
+
+  const recountCoins = useCallback(() => {
+    let count = 0;
+    for (const v of Object.values(tilesRef.current)) {
+      if (v === 'c') count += 1;
+    }
+    totalCoinsRef.current = count;
+  }, []);
 
   const showNotice = useCallback((text: string) => {
     setBannerNotice(text);
@@ -321,12 +345,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
 
+      recountCoins();
+
       if (broadcast) {
         mpSessionRef.current?.sendTilePatch(tx, ty, nextCode);
         scheduleAutoSave();
       }
     },
-    [noGpu, scheduleAutoSave, showNotice]
+    [noGpu, recountCoins, scheduleAutoSave, showNotice]
   );
 
   const handleUndo = useCallback(() => {
@@ -343,21 +369,23 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       soundFX.playPlaceTile(last.prev);
     }
     tileVersionRef.current += 1;
+    recountCoins();
     mpSessionRef.current?.sendTilePatch(last.x, last.y, last.prev);
     scheduleAutoSave();
-  }, [noGpu, scheduleAutoSave]);
+  }, [noGpu, recountCoins, scheduleAutoSave]);
 
   const switchMode = useCallback((nextMode: PlayMode) => {
     if (nextMode === 'build' && !canEditRef.current) return;
     modeRef.current = nextMode;
     setMode(nextMode);
     if (nextMode === 'play') {
+      setNewRecordAchieved(false);
       resetPlayerToStart(playerRef.current, tilesRef.current);
       setHud((prev) => ({
         ...prev,
         runTime: 0,
         coins: 0,
-        totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+        totalCoins: totalCoinsRef.current,
         deaths: 0,
         gravX: 0,
         gravY: 1,
@@ -374,12 +402,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   }, [showNotice, switchMode]);
 
   const handleRestartRun = useCallback(() => {
+    setNewRecordAchieved(false);
     resetPlayerToStart(playerRef.current, tilesRef.current);
     setHud((prev) => ({
       ...prev,
       runTime: 0,
       coins: 0,
-      totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+      totalCoins: totalCoinsRef.current,
       deaths: 0,
       gravX: 0,
       gravY: 1,
@@ -387,6 +416,36 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       finishTime: 0,
     }));
   }, []);
+
+  const handleGoalReached = useCallback(
+    async (finishTimeSec: number) => {
+      const clearMs = Math.max(100, Math.round(finishTimeSec * 1000));
+      const res = await submitFastestClear(initialLevel.id, clearMs, profile);
+      if (!res) return;
+      if (res.isNewRecord) {
+        setNewRecordAchieved(true);
+        setLevelMeta((prev) => ({
+          ...prev,
+          bestTimeMs: res.bestTimeMs,
+          bestTimePlayerId: profile.uid,
+          bestTimePlayerName: res.bestTimePlayerName,
+        }));
+        showNotice(`New fastest clear: ${formatClearTime(res.bestTimeMs)}!`);
+      } else {
+        setLevelMeta((prev) => ({
+          ...prev,
+          bestTimeMs: res.bestTimeMs,
+          bestTimePlayerName: res.bestTimePlayerName,
+        }));
+      }
+    },
+    [initialLevel.id, profile, showNotice]
+  );
+
+  const handleGoalReachedRef = useRef(handleGoalReached);
+  useEffect(() => {
+    handleGoalReachedRef.current = handleGoalReached;
+  }, [handleGoalReached]);
 
   const handleSendEmote = useCallback((emote: string) => {
     localEmoteRef.current = { text: emote, until: Date.now() + 2600 };
@@ -414,6 +473,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         theme: editTheme,
         isPublic: editPublic,
         allowCollab: editCollab,
+        requireAllCoins: editRequireAllCoins,
       });
       setLevelMeta((prev) => ({
         ...prev,
@@ -421,6 +481,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         theme: editTheme,
         isPublic: editPublic,
         allowCollab: editCollab,
+        requireAllCoins: editRequireAllCoins,
       }));
       setShowSettingsModal(false);
       showNotice('Level settings updated.');
@@ -448,6 +509,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         if (!localDirtyRef.current) {
           tilesRef.current = { ...updated.tiles };
           tileVersionRef.current += 1;
+          recountCoins();
         }
       },
       () => {
@@ -455,7 +517,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       }
     );
     return unsub;
-  }, [initialLevel.id]);
+  }, [initialLevel.id, recountCoins]);
 
   // Connect real-time One-Server Multiplayer Session
   useEffect(() => {
@@ -653,9 +715,25 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             input,
             dt,
             particlesRef.current,
-            springTimersRef.current
+            springTimersRef.current,
+            {
+              requireAllCoins: requireAllCoinsRef.current,
+              totalCoins: totalCoinsRef.current,
+            }
           );
           particlesRef.current.length = 0;
+
+          if (simEvents.goalLockedTouched && now - lastGoalLockedNoticeRef.current > 2200) {
+            lastGoalLockedNoticeRef.current = now;
+            const remaining = Math.max(1, totalCoinsRef.current - player.coinsCount);
+            showNotice(
+              `Goal locked! Collect ${remaining} more Star Coin${remaining === 1 ? '' : 's'} to finish.`
+            );
+          }
+
+          if (simEvents.goalJustReached) {
+            void handleGoalReachedRef.current(player.finishTime);
+          }
 
           const targetCamX = Math.max(0, Math.min(worldW - w, player.x - w * 0.5));
           const targetCamY = Math.max(0, Math.min(worldH - h, player.y - h * 0.5));
@@ -667,7 +745,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             setHud({
               runTime: player.runTime,
               coins: player.coinsCount,
-              totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+              totalCoins: totalCoinsRef.current,
               deaths: player.deaths,
               gravX: player.gravX,
               gravY: player.gravY,
@@ -719,15 +797,24 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           lastBuildBorder = borderVal;
         }
 
-        // Rebuild tile DOM layer ONLY when tiles, mode, collected coins, or checkpoint change
+        const goalLocked =
+          modeRef.current === 'play' &&
+          requireAllCoinsRef.current &&
+          totalCoinsRef.current > 0 &&
+          player.coinsCount < totalCoinsRef.current;
+
+        // Rebuild tile DOM layer ONLY when tiles, mode, collected coins, goal lock, or checkpoint change
         const tileSig = `${tileVersionRef.current}|${modeRef.current}|${
           modeRef.current === 'play' ? player.collectedCoins.size : -1
-        }|${modeRef.current === 'play' ? player.activeCheckpointKey ?? '' : ''}`;
+        }|${modeRef.current === 'play' ? player.activeCheckpointKey ?? '' : ''}|${
+          goalLocked ? '1' : '0'
+        }`;
         if (tileSig !== lastTileSig) {
           lastTileSig = tileSig;
           renderNoGpuTilesToDom(tilesEl, tilesRef.current, {
             collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
             activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
+            goalLocked,
           });
         }
 
@@ -941,10 +1028,26 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           input,
           dt,
           particlesRef.current,
-          springTimersRef.current
+          springTimersRef.current,
+          {
+            requireAllCoins: requireAllCoinsRef.current,
+            totalCoins: totalCoinsRef.current,
+          }
         );
         if (!lowSpec && simEvents.shakeIntensity > cam.shake) {
           cam.shake = simEvents.shakeIntensity;
+        }
+
+        if (simEvents.goalLockedTouched && now - lastGoalLockedNoticeRef.current > 2200) {
+          lastGoalLockedNoticeRef.current = now;
+          const remaining = Math.max(1, totalCoinsRef.current - player.coinsCount);
+          showNotice(
+            `Goal locked! Collect ${remaining} more Star Coin${remaining === 1 ? '' : 's'} to finish.`
+          );
+        }
+
+        if (simEvents.goalJustReached) {
+          void handleGoalReachedRef.current(player.finishTime);
         }
 
         // Smooth predictive camera tracking
@@ -960,7 +1063,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           setHud({
             runTime: player.runTime,
             coins: player.coinsCount,
-            totalCoins: Object.values(tilesRef.current).filter((c) => c === 'c').length,
+            totalCoins: totalCoinsRef.current,
             deaths: player.deaths,
             gravX: player.gravX,
             gravY: player.gravY,
@@ -1058,6 +1161,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
         springTimers: springTimersRef.current,
         lowSpec,
+        goalLocked:
+          modeRef.current === 'play' &&
+          requireAllCoinsRef.current &&
+          totalCoinsRef.current > 0 &&
+          player.coinsCount < totalCoinsRef.current,
       };
 
       for (let ty = minVisY; ty <= maxVisY; ty++) {
@@ -1402,11 +1510,27 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               <div className="font-display text-sm font-bold text-white leading-tight max-w-[180px] sm:max-w-[240px] truncate">
                 {levelMeta.title}
               </div>
-              <div className="text-[11px] text-slate-400 font-mono-num flex items-center gap-1.5">
+              <div className="text-[11px] text-slate-400 font-mono-num flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                 <Users className="w-3 h-3 text-emerald-400" />
                 <span>{onlinePeers.length + 1} in room</span>
                 <span aria-hidden="true">·</span>
                 <span>{transport === 'websocket' ? 'Live Server' : 'Cloud Sync'}</span>
+                {levelMeta.bestTimeMs != null && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      title={`Fastest clear: ${formatClearTime(levelMeta.bestTimeMs)} by ${
+                        levelMeta.bestTimePlayerName || 'Explorer'
+                      }`}
+                      className="inline-flex items-center gap-1 text-amber-300"
+                    >
+                      <Trophy className="w-3 h-3 text-amber-400" />
+                      <span>
+                        {formatClearTime(levelMeta.bestTimeMs)} ({levelMeta.bestTimePlayerName || 'Explorer'})
+                      </span>
+                    </span>
+                  </>
+                )}
               </div>
             </div>
             <button
@@ -1497,8 +1621,28 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   <span className="text-slate-200 font-semibold">
                     {hud.runTime.toFixed(1)}s
                   </span>
-                  <span className="text-amber-300 font-semibold">
-                    {hud.coins}/{hud.totalCoins} coins
+                  <span
+                    title={
+                      levelMeta.requireAllCoins && hud.totalCoins > 0
+                        ? 'All Star Coins are required to unlock the Goal'
+                        : 'Collected Star Coins'
+                    }
+                    className={`inline-flex items-center gap-1 font-semibold ${
+                      levelMeta.requireAllCoins && hud.totalCoins > 0 && hud.coins >= hud.totalCoins
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {levelMeta.requireAllCoins && hud.totalCoins > 0 && (
+                      hud.coins >= hud.totalCoins ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Lock className="w-3 h-3 text-amber-400" />
+                      )
+                    )}
+                    <span>
+                      {hud.coins}/{hud.totalCoins} coins
+                    </span>
                   </span>
                   <span className="flex items-center gap-1 text-cyan-300 font-semibold">
                     {hud.gravY === 1 && <ArrowDown className="w-3.5 h-3.5" />}
@@ -1562,6 +1706,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   setEditTheme(levelMeta.theme);
                   setEditPublic(levelMeta.isPublic);
                   setEditCollab(levelMeta.allowCollab);
+                  setEditRequireAllCoins(Boolean(levelMeta.requireAllCoins));
                   setShowSettingsModal(true);
                 }}
                 title="Level settings"
@@ -1689,16 +1834,22 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       {mode === 'play' && hud.finished && (
         <div className="fixed inset-0 z-40 bg-slate-950/75 flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-emerald-400/50 p-6 text-center space-y-5 shadow-2xl">
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <h2 className="font-display text-2xl font-extrabold text-white">Course Cleared</h2>
               <p className="text-xs text-slate-400">{levelMeta.title}</p>
+              {newRecordAchieved && (
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-400/15 border border-amber-400/50 text-xs font-bold text-amber-300">
+                  <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                  <span>New Fastest Record!</span>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-3 gap-3 py-3 border-y border-slate-800 font-mono-num">
               <div>
                 <div className="text-[11px] text-slate-400">Time</div>
                 <div className="text-lg font-bold text-emerald-400">
-                  {hud.finishTime.toFixed(2)}s
+                  {formatClearTime(Math.round(hud.finishTime * 1000))}
                 </div>
               </div>
               <div>
@@ -1712,6 +1863,21 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 <div className="text-lg font-bold text-slate-200">{hud.deaths}</div>
               </div>
             </div>
+
+            {levelMeta.bestTimeMs != null && (
+              <div className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono-num">
+                <span className="flex items-center gap-1.5 text-slate-400">
+                  <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Fastest Clear</span>
+                </span>
+                <span className="text-amber-300 font-semibold">
+                  {formatClearTime(levelMeta.bestTimeMs)}{' '}
+                  <span className="text-slate-300 font-normal">
+                    by {levelMeta.bestTimePlayerName || 'Explorer'}
+                  </span>
+                </span>
+              </div>
+            )}
 
             <div className="flex items-center gap-2.5">
               <button
@@ -1814,6 +1980,23 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   <span className="text-xs font-semibold text-white">
                     Allow Collaborative Building
                   </span>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editRequireAllCoins}
+                    onChange={(e) => setEditRequireAllCoins(e.target.checked)}
+                    className="accent-amber-400 w-4 h-4"
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-white">
+                      Require All Coins to Finish
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Players must collect every Star Coin to unlock the Goal
+                    </div>
+                  </div>
                 </label>
               </div>
 

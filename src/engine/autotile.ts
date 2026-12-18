@@ -763,12 +763,51 @@ function drawSpawnTile(ctx: CanvasRenderingContext2D, tx: number, ty: number, ti
   ctx.restore();
 }
 
-function drawGoalTile(ctx: CanvasRenderingContext2D, tx: number, ty: number, time: number) {
+function drawGoalTile(
+  ctx: CanvasRenderingContext2D,
+  tx: number,
+  ty: number,
+  time: number,
+  locked = false
+) {
   const s = TILE_SIZE;
   const cx = tx * s + s * 0.5;
   const cy = ty * s + s * 0.5;
 
   ctx.save();
+  if (locked) {
+    // Locked steel arch with crossed barrier bars until all Star Coins are collected
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.55)';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 2, 13, Math.PI, 0);
+    ctx.lineTo(cx + 13, ty * s + s - 1);
+    ctx.lineTo(cx - 13, ty * s + s - 1);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 2, 13, Math.PI, 0);
+    ctx.lineTo(cx + 13, ty * s + s - 1);
+    ctx.moveTo(cx - 13, cy - 2);
+    ctx.lineTo(cx - 13, ty * s + s - 1);
+    ctx.stroke();
+
+    // Small golden coin-lock padlock icon in center
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 1, 4, Math.PI, 0);
+    ctx.stroke();
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(cx - 5, cy - 1, 10, 8);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(cx - 1, cy + 1, 2, 4);
+    ctx.restore();
+    return;
+  }
+
   // Swirling radiant portal aura
   const aura = ctx.createRadialGradient(cx, cy, 2, cx, cy, 20);
   aura.addColorStop(0, 'rgba(254, 240, 138, 0.95)');
@@ -807,6 +846,7 @@ function drawLowSpecTile(
   options?: {
     collectedCoins?: Set<string>;
     activeCheckpointKey?: string | null;
+    goalLocked?: boolean;
   }
 ) {
   const s = TILE_SIZE;
@@ -973,6 +1013,15 @@ function drawLowSpecTile(
   }
 
   if (code === 'go') {
+    if (options?.goalLocked) {
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(x + 4, y + 4, s - 8, s - 4);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(x + 8, y + 8, s - 16, s - 10);
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(x + 12, y + 14, 8, 8);
+      return;
+    }
     ctx.fillStyle = '#f59e0b';
     ctx.fillRect(x + 4, y + 4, s - 8, s - 4);
     ctx.fillStyle = '#fef08a';
@@ -997,6 +1046,7 @@ export function drawTile(
     activeCheckpointKey?: string | null;
     springTimers?: Map<string, number>;
     lowSpec?: boolean;
+    goalLocked?: boolean;
   }
 ) {
   if (options?.lowSpec) {
@@ -1042,7 +1092,7 @@ export function drawTile(
       drawSpawnTile(ctx, tx, ty, time);
       break;
     case 'go':
-      drawGoalTile(ctx, tx, ty, time);
+      drawGoalTile(ctx, tx, ty, time, Boolean(options?.goalLocked));
       break;
   }
 }

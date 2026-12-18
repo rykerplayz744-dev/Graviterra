@@ -68,6 +68,7 @@ export interface InputSnapshot {
 export interface SimulationEvents {
   shakeIntensity: number;
   goalJustReached: boolean;
+  goalLockedTouched: boolean;
 }
 
 const GRAVITY_ACCEL = 1180;
@@ -232,9 +233,17 @@ export function stepPlayerPhysics(
   input: InputSnapshot,
   dt: number,
   particles: Particle[],
-  springTimers: Map<string, number>
+  springTimers: Map<string, number>,
+  options?: {
+    requireAllCoins?: boolean;
+    totalCoins?: number;
+  }
 ): SimulationEvents {
-  const events: SimulationEvents = { shakeIntensity: 0, goalJustReached: false };
+  const events: SimulationEvents = {
+    shakeIntensity: 0,
+    goalJustReached: false,
+    goalLockedTouched: false,
+  };
 
   // Update spring bounce visual timers
   for (const [k, val] of springTimers) {
@@ -515,14 +524,22 @@ export function stepPlayerPhysics(
           return events;
         }
       } else if (code === 'go') {
-        player.finished = true;
-        player.finishTime = player.runTime;
-        events.goalJustReached = true;
-        events.shakeIntensity = 6;
-        soundFX.playGoal();
-        spawnParticles(particles, tx * TILE_SIZE + 16, ty * TILE_SIZE + 16, 28, '#fde047', 240, 4.5);
-        spawnParticles(particles, tx * TILE_SIZE + 16, ty * TILE_SIZE + 16, 18, '#38bdf8', 200, 4);
-        return events;
+        const totalCoins = options?.totalCoins ?? 0;
+        const goalLocked = Boolean(
+          options?.requireAllCoins && totalCoins > 0 && player.coinsCount < totalCoins
+        );
+        if (goalLocked) {
+          events.goalLockedTouched = true;
+        } else {
+          player.finished = true;
+          player.finishTime = player.runTime;
+          events.goalJustReached = true;
+          events.shakeIntensity = 6;
+          soundFX.playGoal();
+          spawnParticles(particles, tx * TILE_SIZE + 16, ty * TILE_SIZE + 16, 28, '#fde047', 240, 4.5);
+          spawnParticles(particles, tx * TILE_SIZE + 16, ty * TILE_SIZE + 16, 18, '#38bdf8', 200, 4);
+          return events;
+        }
       } else if (code === 'gu' || code === 'gd' || code === 'gl' || code === 'gr') {
         const targetGX = code === 'gl' ? -1 : code === 'gr' ? 1 : 0;
         const targetGY = code === 'gu' ? -1 : code === 'gd' ? 1 : 0;

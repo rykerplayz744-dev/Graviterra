@@ -111,12 +111,30 @@
         "allowCollab": {
           "type": "boolean"
         },
+        "requireAllCoins": {
+          "type": "boolean",
+          "description": "When true, players must collect every Star Coin in the level before touching the Goal Gate clears it."
+        },
         "tiles": {
           "type": "object",
           "description": "Sparse map of 'x_y' coordinates to short block codes (max 1600 entries)."
         },
         "playCount": {
           "type": "integer"
+        },
+        "bestTimeMs": {
+          "type": "integer",
+          "description": "Fastest verified clear time in milliseconds (100..36000000)."
+        },
+        "bestTimePlayerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bestTimePlayerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
         },
         "createdAt": {
           "type": "string",

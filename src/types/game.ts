@@ -247,10 +247,25 @@ export interface LevelRecord {
   ownerName: string;
   isPublic: boolean;
   allowCollab: boolean;
+  requireAllCoins?: boolean;
   tiles: Record<string, TileCode>;
   playCount: number;
+  bestTimeMs?: number | null;
+  bestTimePlayerId?: string | null;
+  bestTimePlayerName?: string | null;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export function formatClearTime(ms: number): string {
+  const safeMs = Math.max(0, Math.round(ms));
+  const totalSec = safeMs / 1000;
+  if (totalSec < 60) {
+    return `${totalSec.toFixed(2)}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec - mins * 60;
+  return `${mins}:${rem < 10 ? '0' : ''}${rem.toFixed(2)}`;
 }
 
 export interface RemotePlayer {

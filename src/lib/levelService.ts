@@ -10,6 +10,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -170,8 +171,16 @@ function docToLevel(id: string, data: Record<string, unknown>): LevelRecord {
     ownerName: typeof data.ownerName === 'string' ? data.ownerName : 'Creator',
     isPublic: Boolean(data.isPublic),
     allowCollab: Boolean(data.allowCollab),
+    requireAllCoins: Boolean(data.requireAllCoins),
     tiles: sanitizeTilesMap(rawTiles),
     playCount: typeof data.playCount === 'number' ? data.playCount : 0,
+    bestTimeMs:
+      typeof data.bestTimeMs === 'number' && Number.isFinite(data.bestTimeMs)
+        ? data.bestTimeMs
+        : null,
+    bestTimePlayerId: typeof data.bestTimePlayerId === 'string' ? data.bestTimePlayerId : null,
+    bestTimePlayerName:
+      typeof data.bestTimePlayerName === 'string' ? data.bestTimePlayerName : null,
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
@@ -228,12 +237,14 @@ export async function createNewLevel(params: {
   theme: LevelTheme;
   isPublic: boolean;
   allowCollab: boolean;
+  requireAllCoins?: boolean;
   tiles: Record<string, TileCode>;
 }): Promise<LevelRecord> {
   const id = generateLevelId();
   const cleanTitle = sanitizeTitle(params.title);
   const cleanTheme = sanitizeTheme(params.theme);
   const cleanTiles = sanitizeTilesMap(params.tiles);
+  const requireAllCoins = Boolean(params.requireAllCoins);
 
   const levelPayload = {
     id,
@@ -245,6 +256,7 @@ export async function createNewLevel(params: {
     ownerName: sanitizeUsername(params.owner.username),
     isPublic: params.isPublic,
     allowCollab: params.allowCollab,
+    requireAllCoins,
     tiles: cleanTiles,
     playCount: 0,
     createdAt: serverTimestamp(),
@@ -275,8 +287,12 @@ export async function createNewLevel(params: {
     ownerName: sanitizeUsername(params.owner.username),
     isPublic: params.isPublic,
     allowCollab: params.allowCollab,
+    requireAllCoins,
     tiles: cleanTiles,
     playCount: 0,
+    bestTimeMs: null,
+    bestTimePlayerId: null,
+    bestTimePlayerName: null,
   };
 }
 
@@ -302,6 +318,7 @@ export async function updateLevelSettings(
     theme: LevelTheme;
     isPublic: boolean;
     allowCollab: boolean;
+    requireAllCoins: boolean;
   }
 ): Promise<void> {
   const path = `levels/${levelId}`;
@@ -311,10 +328,56 @@ export async function updateLevelSettings(
       theme: sanitizeTheme(updates.theme),
       isPublic: updates.isPublic,
       allowCollab: updates.allowCollab,
+      requireAllCoins: Boolean(updates.requireAllCoins),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function submitFastestClear(
+  levelId: string,
+  clearTimeMs: number,
+  profile: PlayerProfile
+): Promise<{ isNewRecord: boolean; bestTimeMs: number; bestTimePlayerName: string } | null> {
+  const clampedMs = Math.max(100, Math.min(36000000, Math.round(clearTimeMs)));
+  const cleanName = sanitizeUsername(profile.username);
+  const levelRef = doc(db, 'levels', levelId);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(levelRef);
+      if (!snap.exists()) return null;
+      const data = snap.data();
+      const existingBest =
+        typeof data.bestTimeMs === 'number' && Number.isFinite(data.bestTimeMs)
+          ? data.bestTimeMs
+          : null;
+
+      if (existingBest === null || clampedMs < existingBest) {
+        tx.update(levelRef, {
+          bestTimeMs: clampedMs,
+          bestTimePlayerId: profile.uid,
+          bestTimePlayerName: cleanName,
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          isNewRecord: true,
+          bestTimeMs: clampedMs,
+          bestTimePlayerName: cleanName,
+        };
+      }
+
+      return {
+        isNewRecord: false,
+        bestTimeMs: existingBest,
+        bestTimePlayerName:
+          typeof data.bestTimePlayerName === 'string' ? data.bestTimePlayerName : 'Explorer',
+      };
+    });
+  } catch {
+    return null;
   }
 }
 

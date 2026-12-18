@@ -17,6 +17,7 @@ export function renderNoGpuTilesToDom(
   options?: {
     collectedCoins?: Set<string>;
     activeCheckpointKey?: string | null;
+    goalLocked?: boolean;
   }
 ) {
   const frag = document.createDocumentFragment();
@@ -121,8 +122,19 @@ export function renderNoGpuTilesToDom(
       style.top = `${pos.y * TILE_SIZE + 2}px`;
       style.width = '24px';
       style.height = '30px';
-      style.backgroundColor = '#fef08a';
-      style.border = '4px solid #f59e0b';
+      if (options?.goalLocked) {
+        style.backgroundColor = '#1e293b';
+        style.border = '4px solid #64748b';
+        style.color = '#facc15';
+        style.fontSize = '12px';
+        style.fontWeight = '800';
+        style.lineHeight = '22px';
+        style.textAlign = 'center';
+        el.textContent = '★';
+      } else {
+        style.backgroundColor = '#fef08a';
+        style.border = '4px solid #f59e0b';
+      }
     }
 
     frag.appendChild(el);
