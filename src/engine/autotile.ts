@@ -1,6 +1,7 @@
 import {
   BgTileCode,
   FgTileCode,
+  LevelDoorTarget,
   LevelTheme,
   TILE_SIZE,
   TileCode,
@@ -890,6 +891,89 @@ function drawGoalTile(
   ctx.restore();
 }
 
+function drawLevelDoorTile(
+  ctx: CanvasRenderingContext2D,
+  tx: number,
+  ty: number,
+  time: number,
+  targetTitle?: string
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const cx = x + s * 0.5;
+  const cy = y + s * 0.5;
+
+  ctx.save();
+  // Soft arcane violet-cyan portal glow
+  const aura = ctx.createRadialGradient(cx, cy, 2, cx, cy, 22);
+  aura.addColorStop(0, 'rgba(167, 139, 250, 0.85)');
+  aura.addColorStop(0.55, 'rgba(56, 189, 248, 0.42)');
+  aura.addColorStop(1, 'rgba(56, 189, 248, 0)');
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 22, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Dark arched doorway interior
+  ctx.fillStyle = '#1e1b4b';
+  ctx.beginPath();
+  ctx.arc(cx, y + 13, 11.5, Math.PI, 0);
+  ctx.lineTo(cx + 11.5, y + s - 1);
+  ctx.lineTo(cx - 11.5, y + s - 1);
+  ctx.closePath();
+  ctx.fill();
+
+  // Swirling portal vortex inside the door
+  const innerGrad = ctx.createLinearGradient(cx, y + 4, cx, y + s - 2);
+  innerGrad.addColorStop(0, '#c084fc');
+  innerGrad.addColorStop(0.5, '#38bdf8');
+  innerGrad.addColorStop(1, '#312e81');
+  ctx.fillStyle = innerGrad;
+  ctx.globalAlpha = 0.72 + Math.sin(time * 4.5) * 0.16;
+  ctx.beginPath();
+  ctx.arc(cx, y + 14, 7.5, Math.PI, 0);
+  ctx.lineTo(cx + 7.5, y + s - 2.5);
+  ctx.lineTo(cx - 7.5, y + s - 2.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // Carved violet arch frame & threshold
+  ctx.strokeStyle = '#c4b5fd';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(cx, y + 13, 11.5, Math.PI, 0);
+  ctx.lineTo(cx + 11.5, y + s - 1);
+  ctx.moveTo(cx - 11.5, y + 13);
+  ctx.lineTo(cx - 11.5, y + s - 1);
+  ctx.stroke();
+
+  // Keystone gem at the top of the arch
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath();
+  ctx.arc(cx, y + 2.5, 2.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Floating destination level title tag above the door
+  if (targetTitle) {
+    const label = targetTitle.length > 20 ? `${targetTitle.slice(0, 19)}…` : targetTitle;
+    ctx.font = '700 9.5px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.beginPath();
+    ctx.roundRect(cx - tw * 0.5 - 5, y - 18, tw + 10, 14, 4);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(196, 181, 253, 0.75)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#e9d5ff';
+    ctx.fillText(label, cx, y - 8);
+  }
+  ctx.restore();
+}
+
 function drawLowSpecTile(
   ctx: CanvasRenderingContext2D,
   tiles: Record<string, TileCode>,
@@ -901,6 +985,7 @@ function drawLowSpecTile(
     activeCheckpointKey?: string | null;
     goalLocked?: boolean;
     fgTiles?: Record<string, FgTileCode>;
+    doorTargets?: Record<string, LevelDoorTarget>;
   }
 ) {
   const s = TILE_SIZE;
@@ -1084,6 +1169,24 @@ function drawLowSpecTile(
     return;
   }
 
+  if (code === 'ld') {
+    ctx.fillStyle = '#c4b5fd';
+    ctx.fillRect(x + 4, y + 2, s - 8, s - 2);
+    ctx.fillStyle = '#1e1b4b';
+    ctx.fillRect(x + 7, y + 6, s - 14, s - 8);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(x + 10, y + 9, s - 20, s - 13);
+    const doorTitle = options?.doorTargets?.[key]?.levelTitle;
+    if (doorTitle) {
+      const label = doorTitle.length > 18 ? `${doorTitle.slice(0, 17)}…` : doorTitle;
+      ctx.font = '700 9px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#e9d5ff';
+      ctx.fillText(label, x + s * 0.5, y - 4);
+    }
+    return;
+  }
+
   if (code === 'k') {
     drawSpikesTile(ctx, tiles, tx, ty);
   }
@@ -1103,6 +1206,8 @@ export function drawTile(
     lowSpec?: boolean;
     goalLocked?: boolean;
     fgTiles?: Record<string, FgTileCode>;
+    doorTargets?: Record<string, LevelDoorTarget>;
+    doorPreviewTitle?: string;
   }
 ) {
   if (options?.lowSpec) {
@@ -1150,6 +1255,15 @@ export function drawTile(
       break;
     case 'go':
       drawGoalTile(ctx, tx, ty, time, Boolean(options?.goalLocked));
+      break;
+    case 'ld':
+      drawLevelDoorTile(
+        ctx,
+        tx,
+        ty,
+        time,
+        options?.doorPreviewTitle ?? options?.doorTargets?.[key]?.levelTitle
+      );
       break;
   }
 }

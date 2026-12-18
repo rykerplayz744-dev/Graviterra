@@ -135,6 +135,7 @@ class SoundSynth {
       ch: 698,
       st: 466,
       go: 880,
+      ld: 740,
       bg_s: 220,
       bg_w: 247,
       bg_b: 208,
@@ -154,7 +155,6 @@ class SoundSynth {
   }
 
   public playSquirt() {
-    // Bubbly water-gun squirt blip
     this.tone(420, 920, 0.075, 'sine', 0.09);
     this.tone(760, 340, 0.06, 'triangle', 0.055, 0.025);
   }

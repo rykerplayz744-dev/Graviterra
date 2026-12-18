@@ -8,7 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const ALLOWED_TILE_CODES = new Set([
-  'g', 's', 'p', 'i', 'sp', 'k', 'gu', 'gd', 'gl', 'gr', 'c', 'ch', 'st', 'go',
+  'g', 's', 'p', 'i', 'sp', 'k', 'gu', 'gd', 'gl', 'gr', 'c', 'ch', 'st', 'go', 'ld',
 ]);
 
 const ALLOWED_BG_TILE_CODES = new Set([
@@ -43,7 +43,17 @@ interface PeerSession {
 interface LevelRoom {
   id: string;
   sessions: Map<string, PeerSession>;
-  patchHistory: Map<string, { x: number; y: number; code: string | null; layer: 'fg' | 'bg' | 'cover'; at: number }>;
+  patchHistory: Map<
+    string,
+    {
+      x: number;
+      y: number;
+      code: string | null;
+      layer: 'fg' | 'bg' | 'cover';
+      doorTarget?: { levelId: string; levelTitle: string } | null;
+      at: number;
+    }
+  >;
 }
 
 const activeRooms = new Map<string, LevelRoom>();
@@ -305,7 +315,30 @@ async function boot() {
           return;
         }
 
-        room.patchHistory.set(`${layer}:${x}_${y}`, { x, y, code, layer, at: Date.now() });
+        const rawDoor = data.doorTarget as { levelId?: unknown; levelTitle?: unknown } | null | undefined;
+        const doorTarget =
+          code === 'ld' &&
+          rawDoor &&
+          typeof rawDoor.levelId === 'string' &&
+          rawDoor.levelId.trim().length > 0 &&
+          rawDoor.levelId.length <= 128
+            ? {
+                levelId: rawDoor.levelId.trim(),
+                levelTitle:
+                  typeof rawDoor.levelTitle === 'string'
+                    ? rawDoor.levelTitle.trim().slice(0, 60) || 'Level'
+                    : 'Level',
+              }
+            : null;
+
+        room.patchHistory.set(`${layer}:${x}_${y}`, {
+          x,
+          y,
+          code,
+          layer,
+          doorTarget,
+          at: Date.now(),
+        });
         sendToRoom(
           room,
           {
@@ -314,6 +347,7 @@ async function boot() {
             y,
             code,
             layer,
+            doorTarget,
             byUid: session.uid,
             byName: session.username,
           },

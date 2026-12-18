@@ -3,6 +3,7 @@ import {
   AnyTileCode,
   EditorTool,
   LEVEL_HEIGHT,
+  LevelDoorTarget,
   MAX_LEVEL_WIDTH,
   PlayerProfile,
   PlayMode,
@@ -51,6 +52,19 @@ const VALID_ANIM_STATES = new Set<LocalPlayerSnapshot['animState']>([
 function clampNum(val: unknown, min: number, max: number, fallback: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(max, val));
+}
+
+function parseDoorTarget(raw: unknown): LevelDoorTarget | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { levelId?: unknown; levelTitle?: unknown };
+  if (typeof obj.levelId !== 'string' || !obj.levelId.trim()) return null;
+  return {
+    levelId: obj.levelId.trim().slice(0, 128),
+    levelTitle:
+      typeof obj.levelTitle === 'string' && obj.levelTitle.trim()
+        ? obj.levelTitle.trim().slice(0, 60)
+        : 'Level',
+  };
 }
 
 export class MultiplayerSession {
@@ -133,7 +147,13 @@ export class MultiplayerSession {
           }
           this.callbacks.onPlayersChange(new Map(this.players));
           const patches = Array.isArray(msg.patches)
-            ? (msg.patches as Array<{ x: number; y: number; code: AnyTileCode | null; layer?: TileLayer }>)
+            ? (msg.patches as Array<{
+                x: number;
+                y: number;
+                code: AnyTileCode | null;
+                layer?: TileLayer;
+                doorTarget?: unknown;
+              }>)
             : [];
           for (const patch of patches) {
             this.callbacks.onTilePatch({
@@ -141,6 +161,7 @@ export class MultiplayerSession {
               y: patch.y,
               code: patch.code,
               layer: patch.layer === 'bg' ? 'bg' : patch.layer === 'cover' ? 'cover' : 'fg',
+              doorTarget: parseDoorTarget(patch.doorTarget),
               byUid: 'server',
               byName: 'Room',
             });
@@ -177,6 +198,7 @@ export class MultiplayerSession {
               y: msg.y,
               code: (msg.code as AnyTileCode | null) ?? null,
               layer: msg.layer === 'bg' ? 'bg' : msg.layer === 'cover' ? 'cover' : 'fg',
+              doorTarget: parseDoorTarget(msg.doorTarget),
               byUid: typeof msg.byUid === 'string' ? msg.byUid : '',
               byName: typeof msg.byName === 'string' ? msg.byName : 'Collaborator',
             });
@@ -363,6 +385,7 @@ export class MultiplayerSession {
         y,
         code,
         layer,
+        doorTarget: parseDoorTarget(p.doorTarget),
         byUid,
         byName: sanitizeUsername(typeof p.byName === 'string' ? p.byName : 'Collaborator'),
       });
@@ -496,7 +519,13 @@ export class MultiplayerSession {
     }
   }
 
-  public sendTilePatch(x: number, y: number, code: AnyTileCode | null, layer: TileLayer = 'fg') {
+  public sendTilePatch(
+    x: number,
+    y: number,
+    code: AnyTileCode | null,
+    layer: TileLayer = 'fg',
+    doorTarget?: LevelDoorTarget | null
+  ) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
         JSON.stringify({
@@ -505,6 +534,7 @@ export class MultiplayerSession {
           y,
           code,
           layer,
+          doorTarget: doorTarget ?? null,
         })
       );
       return;
@@ -519,6 +549,7 @@ export class MultiplayerSession {
           y,
           code,
           layer,
+          doorTarget: doorTarget ?? null,
           byUid: this.profile.uid,
           byName: this.profile.username,
         },

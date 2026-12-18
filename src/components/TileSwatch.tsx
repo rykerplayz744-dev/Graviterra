@@ -28,6 +28,7 @@ const NO_GPU_SYMBOLS: Partial<Record<AnyTileCode, string>> = {
   k: '▲',
   c: '●',
   go: '◎',
+  ld: 'Π',
   bg_l: '+',
   fg_g: '◇',
   fg_s: '◇',

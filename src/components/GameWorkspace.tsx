@@ -7,6 +7,7 @@ import {
   FG_TILE_CATALOG,
   FgTileCode,
   LEVEL_HEIGHT,
+  LevelDoorTarget,
   LevelRecord,
   LevelTheme,
   MAX_LEVEL_WIDTH,
@@ -52,8 +53,11 @@ import { soundFX } from '../engine/sound';
 import { formatSupabaseError } from '../lib/supabase';
 import {
   clearLocalLevelDraft,
+  getLevelById,
   isLocalOnlyLevelId,
+  readLocalOfflineLevels,
   sanitizeBgTilesMap,
+  sanitizeDoorTargetsMap,
   sanitizeFgTilesMap,
   sanitizeLevelWidth,
   sanitizeTilesMap,
@@ -82,6 +86,8 @@ import {
   ArrowRight,
   ArrowUp,
   Check,
+  DoorOpen,
+  Droplets,
   Eraser,
   Hammer,
   Lock,
@@ -108,32 +114,13 @@ interface GameWorkspaceProps {
   profile: PlayerProfile;
   startInPlayMode: boolean;
   perfMode: PerfMode;
-  squirtGunEnabled: boolean;
-  adminMenuOpen: boolean;
-  onWarpToLevel: (level: LevelRecord) => void;
-  onRegisterAdminDoorHandlers: (
-    handlers: { spawn: (level: LevelRecord) => void; clear: () => void } | null
-  ) => void;
-  onPlacedDoorCountChange: (count: number) => void;
+  squirtGunEnabled?: boolean;
+  adminMenuOpen?: boolean;
+  activeDoorTarget?: LevelDoorTarget | null;
+  onOpenAdminMenu?: () => void;
+  onWarpToLevel?: (level: LevelRecord) => void;
+  onRegisterEquipLevelDoor?: (handler: ((level: LevelRecord) => void) | null) => void;
   onExitLobby: () => void;
-}
-
-interface WaterDrop {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  life: number;
-  maxLife: number;
-  radius: number;
-}
-
-interface AdminLevelDoor {
-  id: string;
-  x: number;
-  y: number;
-  level: LevelRecord;
-  cooldown: number;
 }
 
 interface HudTelemetry {
@@ -203,160 +190,106 @@ function computeRevealedFgKeys(
   return revealed;
 }
 
+interface WaterDrop {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  radius: number;
+}
+
 function drawSquirtGun(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   aimAngle: number,
+  recoil: number,
   lowSpec: boolean
-) {
+): void {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(aimAngle);
-  const flipped = Math.cos(aimAngle) < 0;
-  if (flipped) {
-    ctx.scale(1, -1);
-  }
+  const flipY = Math.cos(aimAngle) < 0 ? -1 : 1;
+  ctx.scale(1, flipY);
+  const kick = -recoil * 3.2;
 
   if (lowSpec) {
-    // Crisp flat squirt gun for Low-End PC mode
     ctx.fillStyle = '#06b6d4';
-    ctx.fillRect(3, -4, 14, 6);
-    ctx.fillStyle = '#84cc16';
-    ctx.fillRect(5, -8, 8, 4);
-    ctx.fillStyle = '#f97316';
-    ctx.fillRect(16, -3, 4, 4);
-    ctx.fillStyle = '#0284c7';
-    ctx.fillRect(4, 2, 4, 5);
+    ctx.fillRect(4 + kick, -4, 15, 7);
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(18 + kick, -3, 4, 5);
+    ctx.fillStyle = '#0ea5e9';
+    ctx.fillRect(7 + kick, 3, 4, 6);
     ctx.restore();
     return;
   }
 
-  // Handle grip
+  // Grip handle
   ctx.fillStyle = '#0284c7';
   ctx.beginPath();
-  ctx.roundRect(3, 1.5, 4.5, 6.5, 1.5);
+  ctx.roundRect(6 + kick, 2, 5, 8, 2);
   ctx.fill();
 
-  // Translucent neon-lime water tank on top
-  ctx.fillStyle = '#84cc16';
+  // Translucent top water tank
+  ctx.fillStyle = '#38bdf8';
+  ctx.strokeStyle = '#bae6fd';
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.roundRect(5, -8.5, 9, 4.8, 2.2);
+  ctx.roundRect(6 + kick, -8.5, 9, 4.5, 2);
   ctx.fill();
-  ctx.fillStyle = 'rgba(224, 242, 254, 0.7)';
-  ctx.fillRect(6.5, -7.2, 6, 1.8);
+  ctx.stroke();
 
-  // Main cyan body
+  // Main neon squirt-gun body
   ctx.fillStyle = '#06b6d4';
+  ctx.strokeStyle = '#083344';
+  ctx.lineWidth = 1.2;
   ctx.beginPath();
-  ctx.roundRect(2.5, -4, 14, 6.2, 2.5);
+  ctx.roundRect(4 + kick, -4.5, 15, 7, 2.5);
   ctx.fill();
-  ctx.fillStyle = '#67e8f9';
-  ctx.fillRect(4.5, -3.1, 9.5, 1.6);
+  ctx.stroke();
 
-  // Bright orange nozzle tip
-  ctx.fillStyle = '#f97316';
+  // Bright yellow trigger + nozzle tip
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(11 + kick, 2.2, 2.5, 3);
   ctx.beginPath();
-  ctx.roundRect(15.5, -2.8, 4.5, 3.8, 1.4);
+  ctx.roundRect(18 + kick, -3.2, 4.5, 4.4, 1.5);
   ctx.fill();
 
   ctx.restore();
 }
 
-function drawWaterDrop(ctx: CanvasRenderingContext2D, drop: WaterDrop, lowSpec: boolean) {
-  const alpha = Math.max(0, Math.min(1, drop.life / drop.maxLife));
+function drawWaterDrop(
+  ctx: CanvasRenderingContext2D,
+  drop: WaterDrop,
+  lowSpec: boolean
+): void {
+  const alpha = Math.max(0.15, Math.min(1, drop.life / Math.max(0.1, drop.maxLife * 0.45)));
   if (lowSpec) {
     ctx.fillStyle = '#38bdf8';
-    const d = Math.max(3, Math.round(drop.radius * 2));
-    ctx.fillRect(drop.x - d * 0.5, drop.y - d * 0.5, d, d);
+    ctx.fillRect(drop.x - 2, drop.y - 2, 4, 4);
     return;
   }
-
   const speed = Math.hypot(drop.vx, drop.vy);
   const angle = Math.atan2(drop.vy, drop.vx);
-  const stretch = Math.min(2.1, 1 + speed / 340);
+  const stretch = 1 + Math.min(0.85, speed / 420);
 
   ctx.save();
-  ctx.globalAlpha = 0.25 + alpha * 0.72;
   ctx.translate(drop.x, drop.y);
   ctx.rotate(angle);
-  ctx.scale(stretch, 1 / Math.sqrt(stretch));
+  ctx.globalAlpha = alpha;
 
   ctx.fillStyle = '#38bdf8';
   ctx.beginPath();
-  ctx.arc(0, 0, drop.radius, 0, Math.PI * 2);
+  ctx.ellipse(0, 0, drop.radius * stretch, drop.radius * 0.78, 0, 0, Math.PI * 2);
   ctx.fill();
 
   ctx.fillStyle = '#e0f2fe';
   ctx.beginPath();
-  ctx.arc(-drop.radius * 0.25, -drop.radius * 0.25, drop.radius * 0.42, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
-
-function drawAdminLevelDoor(
-  ctx: CanvasRenderingContext2D,
-  door: AdminLevelDoor,
-  time: number,
-  lowSpec: boolean
-) {
-  const x = door.x;
-  const y = door.y;
-
-  ctx.save();
-  if (!lowSpec) {
-    const aura = ctx.createRadialGradient(x, y - 4, 4, x, y - 4, 30);
-    aura.addColorStop(0, 'rgba(167, 139, 250, 0.75)');
-    aura.addColorStop(0.55, 'rgba(56, 189, 248, 0.35)');
-    aura.addColorStop(1, 'rgba(56, 189, 248, 0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(x, y - 4, 30, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Dark glowing doorway interior
-  ctx.fillStyle = '#1e1b4b';
-  ctx.beginPath();
-  ctx.arc(x, y - 10, 14, Math.PI, 0);
-  ctx.lineTo(x + 14, y + 14);
-  ctx.lineTo(x - 14, y + 14);
-  ctx.closePath();
+  ctx.arc(drop.radius * 0.25, -drop.radius * 0.22, drop.radius * 0.34, 0, Math.PI * 2);
   ctx.fill();
 
-  // Inner shimmering portal swirl
-  ctx.fillStyle = lowSpec ? '#8b5cf6' : 'rgba(56, 189, 248, 0.55)';
-  ctx.beginPath();
-  ctx.arc(x, y - 8, 9 + Math.sin(time * 4) * 1.2, Math.PI, 0);
-  ctx.lineTo(x + 9, y + 12);
-  ctx.lineTo(x - 9, y + 12);
-  ctx.closePath();
-  ctx.fill();
-
-  // Ornate arch frame
-  ctx.strokeStyle = '#c4b5fd';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(x, y - 10, 14, Math.PI, 0);
-  ctx.lineTo(x + 14, y + 14);
-  ctx.lineTo(x - 14, y + 14);
-  ctx.closePath();
-  ctx.stroke();
-
-  // Destination label above door
-  const label = door.level.title.length > 22 ? `${door.level.title.slice(0, 21)}…` : door.level.title;
-  ctx.font = '700 10px "Plus Jakarta Sans", system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  const tw = ctx.measureText(label).width;
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-  ctx.beginPath();
-  ctx.roundRect(x - tw * 0.5 - 6, y - 42, tw + 12, 16, 4);
-  ctx.fill();
-  ctx.strokeStyle = '#a78bfa';
-  ctx.lineWidth = 1;
-  ctx.stroke();
-  ctx.fillStyle = '#e9d5ff';
-  ctx.fillText(label, x, y - 30.5);
   ctx.restore();
 }
 
@@ -365,11 +298,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   profile,
   startInPlayMode,
   perfMode,
-  squirtGunEnabled,
-  adminMenuOpen,
+  squirtGunEnabled = false,
+  adminMenuOpen = false,
+  activeDoorTarget = null,
+  onOpenAdminMenu,
   onWarpToLevel,
-  onRegisterAdminDoorHandlers,
-  onPlacedDoorCountChange,
+  onRegisterEquipLevelDoor,
   onExitLobby,
 }) => {
   const lowSpec = perfMode === 'low';
@@ -447,6 +381,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const tilesRef = useRef<Record<string, TileCode>>({ ...initialLevel.tiles });
   const bgTilesRef = useRef<Record<string, BgTileCode>>({ ...(initialLevel.bgTiles ?? {}) });
   const fgTilesRef = useRef<Record<string, FgTileCode>>({ ...(initialLevel.fgTiles ?? {}) });
+  const doorTargetsRef = useRef<Record<string, LevelDoorTarget>>({
+    ...(initialLevel.doorTargets ?? {}),
+  });
+  const activeDoorTargetRef = useRef<LevelDoorTarget | null>(activeDoorTarget);
+  const squirtGunEnabledRef = useRef<boolean>(squirtGunEnabled);
+  const adminMenuOpenRef = useRef<boolean>(adminMenuOpen);
+  const onWarpToLevelRef = useRef(onWarpToLevel);
+  const warpingRef = useRef<boolean>(false);
+  const mouseWorldRef = useRef<{ x: number; y: number } | null>(null);
+  const waterDropsRef = useRef<WaterDrop[]>([]);
+  const squirtRecoilRef = useRef<number>(0);
+
   const fgAlphaMapRef = useRef<Map<string, number>>(new Map());
   const totalCoinsRef = useRef<number>(
     Object.values(initialLevel.tiles).filter((c) => c === 'c').length
@@ -471,7 +417,15 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const particlesRef = useRef<Particle[]>([]);
   const springTimersRef = useRef<Map<string, number>>(new Map());
   const tilePopTimersRef = useRef<Map<string, number>>(new Map());
-  const undoStackRef = useRef<Array<{ x: number; y: number; layer: TileLayer; prev: AnyTileCode | null }>>([]);
+  const undoStackRef = useRef<
+    Array<{
+      x: number;
+      y: number;
+      layer: TileLayer;
+      prev: AnyTileCode | null;
+      prevDoorTarget?: LevelDoorTarget | null;
+    }>
+  >([]);
 
   const cameraRef = useRef({
     x: Math.max(0, findSpawnPoint(initialLevel.tiles).x - 240),
@@ -499,13 +453,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const keysHeldRef = useRef<Set<string>>(new Set());
   const jumpJustPressedRef = useRef<boolean>(false);
   const localEmoteRef = useRef<{ text: string; until: number } | null>(null);
-  const squirtGunEnabledRef = useRef<boolean>(squirtGunEnabled);
-  const adminMenuOpenRef = useRef<boolean>(adminMenuOpen);
-  const mouseWorldRef = useRef<{ x: number; y: number } | null>(null);
-  const waterDropsRef = useRef<WaterDrop[]>([]);
-  const adminDoorsRef = useRef<AdminLevelDoor[]>([]);
-  const warpingRef = useRef<boolean>(false);
-  const onWarpToLevelRef = useRef(onWarpToLevel);
 
   const mpSessionRef = useRef<MultiplayerSession | null>(null);
   const transportRef = useRef<TransportMode>('connecting');
@@ -551,13 +498,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     levelWidthRef.current = sanitizeLevelWidth(levelMeta.width);
   }, [levelMeta.width]);
   useEffect(() => {
+    activeDoorTargetRef.current = activeDoorTarget;
+  }, [activeDoorTarget]);
+  useEffect(() => {
     squirtGunEnabledRef.current = squirtGunEnabled;
   }, [squirtGunEnabled]);
   useEffect(() => {
     adminMenuOpenRef.current = adminMenuOpen;
     if (adminMenuOpen) {
       keysHeldRef.current.clear();
-      jumpJustPressedRef.current = false;
+      pointerStateRef.current.painting = false;
+      pointerStateRef.current.erasing = false;
+      pointerStateRef.current.panning = false;
     }
   }, [adminMenuOpen]);
   useEffect(() => {
@@ -592,81 +544,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }, 2800);
   }, []);
 
-  // Register Admin Level Door placement & clear handlers for the R-Ctrl Admin Menu
-  useEffect(() => {
-    onRegisterAdminDoorHandlers({
-      spawn: (targetLevel: LevelRecord) => {
-        const player = playerRef.current;
-        const worldW = levelWidthRef.current * TILE_SIZE;
-        const worldH = LEVEL_HEIGHT * TILE_SIZE;
-        const offsetX = modeRef.current === 'play' ? player.facing * 52 : 0;
-        const baseX =
-          modeRef.current === 'play'
-            ? player.x + offsetX
-            : cameraRef.current.x + 220;
-        const baseY =
-          modeRef.current === 'play'
-            ? player.y
-            : cameraRef.current.y + 160;
-        const doorX = Math.max(24, Math.min(worldW - 24, baseX));
-        const doorY = Math.max(44, Math.min(worldH - 24, baseY));
-        adminDoorsRef.current.push({
-          id: `door_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          x: doorX,
-          y: doorY,
-          level: targetLevel,
-          cooldown: 0.9,
-        });
-        onPlacedDoorCountChange(adminDoorsRef.current.length);
-        showNotice(`Placed Level Door to "${targetLevel.title}" — walk into it to enter!`);
-      },
-      clear: () => {
-        adminDoorsRef.current = [];
-        onPlacedDoorCountChange(0);
-        showNotice('Cleared all placed Level Doors.');
-      },
-    });
-    return () => {
-      onRegisterAdminDoorHandlers(null);
-    };
-  }, [onPlacedDoorCountChange, onRegisterAdminDoorHandlers, showNotice]);
-
-  const squirtWaterBurst = useCallback(
-    (targetWorldX: number, targetWorldY: number) => {
-      const player = playerRef.current;
-      const dx = targetWorldX - player.x;
-      const dy = targetWorldY - player.y;
-      const baseAngle =
-        dx * dx + dy * dy > 4 ? Math.atan2(dy, dx) : player.facing >= 0 ? 0 : Math.PI;
-      const muzzleX = player.x + Math.cos(baseAngle) * 18;
-      const muzzleY = player.y + Math.sin(baseAngle) * 18;
-
-      const dropCount = 5;
-      for (let i = 0; i < dropCount; i++) {
-        const spread = (i - (dropCount - 1) * 0.5) * 0.065 + (Math.random() - 0.5) * 0.06;
-        const angle = baseAngle + spread;
-        const speed = 320 + Math.random() * 120;
-        const maxLife = 0.72 + Math.random() * 0.35;
-        waterDropsRef.current.push({
-          x: muzzleX + (Math.random() - 0.5) * 3,
-          y: muzzleY + (Math.random() - 0.5) * 3,
-          vx: Math.cos(angle) * speed + player.vx * 0.2,
-          vy: Math.sin(angle) * speed + player.vy * 0.2,
-          life: maxLife,
-          maxLife,
-          radius: 2.8 + Math.random() * 1.5,
-        });
-      }
-
-      if (waterDropsRef.current.length > 90) {
-        waterDropsRef.current.splice(0, waterDropsRef.current.length - 90);
-      }
-
-      soundFX.playSquirt();
-    },
-    []
-  );
-
   const persistTilesNow = useCallback(async () => {
     if (!canEditRef.current) return;
     if (saveTimerRef.current !== null) {
@@ -689,6 +566,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const tilesSnapshot = { ...tilesRef.current };
     const bgTilesSnapshot = { ...bgTilesRef.current };
     const fgTilesSnapshot = { ...fgTilesRef.current };
+    const doorTargetsSnapshot = { ...doorTargetsRef.current };
 
     // Local-only offline levels or quota-halted sessions save straight to browser localStorage
     if (isLocalOnlyLevelId(initialLevel.id) || quotaHaltedRef.current) {
@@ -697,7 +575,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         tilesSnapshot,
         bgTilesSnapshot,
         levelWidthRef.current,
-        fgTilesSnapshot
+        fgTilesSnapshot,
+        doorTargetsSnapshot
       );
       if (isLocalOnlyLevelId(initialLevel.id)) {
         setLevelMeta((prev) => {
@@ -707,6 +586,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             tiles: tilesSnapshot,
             bgTiles: bgTilesSnapshot,
             fgTiles: fgTilesSnapshot,
+            doorTargets: doorTargetsSnapshot,
             bestTimeMs: null,
             bestTimePlayerId: null,
             bestTimePlayerName: null,
@@ -729,7 +609,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         tilesSnapshot,
         bgTilesSnapshot,
         levelWidthRef.current,
-        fgTilesSnapshot
+        fgTilesSnapshot,
+        doorTargetsSnapshot
       );
       clearLocalLevelDraft(initialLevel.id);
       lastSavedVersionRef.current = versionAtStart;
@@ -756,7 +637,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         tilesSnapshot,
         bgTilesSnapshot,
         levelWidthRef.current,
-        fgTilesSnapshot
+        fgTilesSnapshot,
+        doorTargetsSnapshot
       );
       setSaveStatus('dirty');
       showNotice(formatSupabaseError(err, 'Could not save changes to server.'));
@@ -801,7 +683,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       ty: number,
       nextCode: AnyTileCode | null,
       broadcast: boolean,
-      layerOverride?: TileLayer
+      layerOverride?: TileLayer,
+      doorTargetOverride?: LevelDoorTarget | null
     ) => {
       if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= LEVEL_HEIGHT) return;
       const key = tileKey(tx, ty);
@@ -991,8 +874,28 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       // === Main tile layer ('fg') ===
       const current = tilesRef.current[key] ?? null;
+      const currentDoorTarget = doorTargetsRef.current[key] ?? null;
       const nextFg = nextCode as TileCode | null;
-      if (current === nextFg) return;
+      const resolvedDoorTarget =
+        nextFg === 'ld'
+          ? doorTargetOverride !== undefined
+            ? doorTargetOverride
+            : activeDoorTargetRef.current
+          : null;
+
+      if (nextFg === 'ld' && !resolvedDoorTarget && broadcast) {
+        if (performance.now() - lastBlockedNoticeRef.current > 1600) {
+          lastBlockedNoticeRef.current = performance.now();
+          showNotice('Press Right Ctrl and pick a target level for the Level Door block first.');
+        }
+        return;
+      }
+
+      const sameDoorTarget =
+        nextFg !== 'ld' ||
+        (currentDoorTarget?.levelId === resolvedDoorTarget?.levelId &&
+          currentDoorTarget?.levelTitle === resolvedDoorTarget?.levelTitle);
+      if (current === nextFg && sameDoorTarget) return;
 
       // Rule: Solid full-cell blocks cannot be placed on top of background blocks
       // (Timber Bridges, Interactive & Gravity Field blocks CAN be placed on top of background blocks)
@@ -1036,12 +939,19 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       }
 
       if (broadcast) {
-        undoStackRef.current.push({ x: tx, y: ty, layer: 'fg', prev: current });
+        undoStackRef.current.push({
+          x: tx,
+          y: ty,
+          layer: 'fg',
+          prev: current,
+          prevDoorTarget: currentDoorTarget,
+        });
         if (undoStackRef.current.length > 100) undoStackRef.current.shift();
       }
 
       if (nextFg === null) {
         delete tilesRef.current[key];
+        delete doorTargetsRef.current[key];
         tileVersionRef.current += 1;
         if (broadcast) soundFX.playEraseTile();
         if (!noGpu) {
@@ -1057,6 +967,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       } else {
         tilesRef.current[key] = nextFg;
+        if (nextFg === 'ld' && resolvedDoorTarget) {
+          doorTargetsRef.current[key] = resolvedDoorTarget;
+        } else {
+          delete doorTargetsRef.current[key];
+        }
         tileVersionRef.current += 1;
         if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
         if (broadcast) soundFX.playPlaceTile(nextFg);
@@ -1066,7 +981,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             tx * TILE_SIZE + 16,
             ty * TILE_SIZE + 16,
             6,
-            '#e2e8f0',
+            nextFg === 'ld' ? '#a78bfa' : '#e2e8f0',
             75,
             2.6
           );
@@ -1093,7 +1008,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       );
 
       if (broadcast) {
-        mpSessionRef.current?.sendTilePatch(tx, ty, nextFg, 'fg');
+        mpSessionRef.current?.sendTilePatch(
+          tx,
+          ty,
+          nextFg,
+          'fg',
+          nextFg === 'ld' ? resolvedDoorTarget : null
+        );
         scheduleAutoSave();
       }
     },
@@ -1105,6 +1026,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const last = undoStackRef.current.pop();
     if (!last) return;
     const key = tileKey(last.x, last.y);
+    let restoredDoorTarget: LevelDoorTarget | null = null;
     if (last.layer === 'cover') {
       if (last.prev === null) {
         delete fgTilesRef.current[key];
@@ -1127,9 +1049,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     } else {
       if (last.prev === null) {
         delete tilesRef.current[key];
+        delete doorTargetsRef.current[key];
         soundFX.playEraseTile();
       } else if (!isBgTileCode(last.prev) && !isFgTileCode(last.prev)) {
         tilesRef.current[key] = last.prev;
+        if (last.prev === 'ld' && last.prevDoorTarget) {
+          doorTargetsRef.current[key] = last.prevDoorTarget;
+          restoredDoorTarget = last.prevDoorTarget;
+        } else {
+          delete doorTargetsRef.current[key];
+        }
         if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
         soundFX.playPlaceTile(last.prev);
       }
@@ -1146,7 +1075,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             bestTimePlayerName: null,
           }
     );
-    mpSessionRef.current?.sendTilePatch(last.x, last.y, last.prev, last.layer);
+    mpSessionRef.current?.sendTilePatch(
+      last.x,
+      last.y,
+      last.prev,
+      last.layer,
+      restoredDoorTarget
+    );
     scheduleAutoSave();
   }, [noGpu, recountCoins, scheduleAutoSave]);
 
@@ -1171,6 +1106,31 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       }));
     }
   }, []);
+
+  // Allow the Right-Ctrl Admin Menu to equip the secret Level Door editor block directly
+  useEffect(() => {
+    if (!onRegisterEquipLevelDoor) return;
+    onRegisterEquipLevelDoor((targetLevel: LevelRecord) => {
+      if (!canEditRef.current) {
+        showNotice('You do not have edit permissions on this level.');
+        return;
+      }
+      const target: LevelDoorTarget = {
+        levelId: targetLevel.id,
+        levelTitle: targetLevel.title,
+      };
+      activeDoorTargetRef.current = target;
+      selectedToolRef.current = 'ld';
+      setSelectedTool('ld');
+      if (modeRef.current !== 'build') {
+        switchMode('build');
+      }
+      showNotice(`Secret Level Door ready → "${target.levelTitle}". Click to place in editor.`);
+    });
+    return () => {
+      onRegisterEquipLevelDoor(null);
+    };
+  }, [onRegisterEquipLevelDoor, showNotice, switchMode]);
 
   const handleSyncPlaytestAll = useCallback(() => {
     mpSessionRef.current?.sendSyncPlaytest();
@@ -1283,6 +1243,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 tiles: tilesRef.current,
                 bgTiles: bgTilesRef.current,
                 fgTiles: fgTilesRef.current,
+                doorTargets: doorTargetsRef.current,
               }
             : {}),
         });
@@ -1292,6 +1253,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         tilesRef.current = sanitizeTilesMap(tilesRef.current, nextWidth);
         bgTilesRef.current = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, tilesRef.current);
         fgTilesRef.current = sanitizeFgTilesMap(fgTilesRef.current, nextWidth, tilesRef.current);
+        doorTargetsRef.current = sanitizeDoorTargetsMap(
+          doorTargetsRef.current,
+          nextWidth,
+          tilesRef.current
+        );
         tileVersionRef.current += 1;
         recountCoins();
       }
@@ -1317,6 +1283,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 tiles: { ...tilesRef.current },
                 bgTiles: { ...bgTilesRef.current },
                 fgTiles: { ...fgTilesRef.current },
+                doorTargets: { ...doorTargetsRef.current },
               }
             : {}),
           bestTimeMs: null,
@@ -1347,25 +1314,34 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       let cleanedTiles: Record<string, TileCode>;
       let cleanedBgTiles: Record<string, BgTileCode>;
       let cleanedFgTiles: Record<string, FgTileCode>;
+      let cleanedDoorTargets: Record<string, LevelDoorTarget>;
       if (isLocalOnlyLevelId(levelMeta.id)) {
         cleanedTiles = sanitizeTilesMap(tilesRef.current, nextWidth);
         cleanedBgTiles = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, cleanedTiles);
         cleanedFgTiles = sanitizeFgTilesMap(fgTilesRef.current, nextWidth, cleanedTiles);
+        cleanedDoorTargets = sanitizeDoorTargetsMap(
+          doorTargetsRef.current,
+          nextWidth,
+          cleanedTiles
+        );
       } else {
         const res = await updateLevelWidth(
           levelMeta.id,
           nextWidth,
           tilesRef.current,
           bgTilesRef.current,
-          fgTilesRef.current
+          fgTilesRef.current,
+          doorTargetsRef.current
         );
         cleanedTiles = res.tiles;
         cleanedBgTiles = res.bgTiles;
         cleanedFgTiles = res.fgTiles;
+        cleanedDoorTargets = res.doorTargets;
       }
       tilesRef.current = cleanedTiles;
       bgTilesRef.current = cleanedBgTiles;
       fgTilesRef.current = cleanedFgTiles;
+      doorTargetsRef.current = cleanedDoorTargets;
       tileVersionRef.current += 1;
       lastSavedVersionRef.current = tileVersionRef.current;
       levelWidthRef.current = nextWidth;
@@ -1379,6 +1355,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           tiles: cleanedTiles,
           bgTiles: cleanedBgTiles,
           fgTiles: cleanedFgTiles,
+          doorTargets: cleanedDoorTargets,
           bestTimeMs: null,
           bestTimePlayerId: null,
           bestTimePlayerName: null,
@@ -1433,6 +1410,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           tilesRef.current = { ...updated.tiles };
           bgTilesRef.current = { ...(updated.bgTiles ?? {}) };
           fgTilesRef.current = { ...(updated.fgTiles ?? {}) };
+          doorTargetsRef.current = { ...(updated.doorTargets ?? {}) };
           tileVersionRef.current += 1;
           lastSavedVersionRef.current = tileVersionRef.current;
           recountCoins();
@@ -1463,7 +1441,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         if (!allowCollabRef.current && patch.byUid && patch.byUid !== ownerIdRef.current) {
           return;
         }
-        applyTileChange(patch.x, patch.y, patch.code, false, patch.layer);
+        applyTileChange(patch.x, patch.y, patch.code, false, patch.layer, patch.doorTarget);
       },
       onSyncPlaytest: (byName) => {
         switchMode('play');
@@ -1484,7 +1462,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             tilesRef.current,
             bgTilesRef.current,
             levelWidthRef.current,
-            fgTilesRef.current
+            fgTilesRef.current,
+            doorTargetsRef.current
           );
         } else {
           void saveLevelTiles(
@@ -1492,14 +1471,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             tilesRef.current,
             bgTilesRef.current,
             levelWidthRef.current,
-            fgTilesRef.current
+            fgTilesRef.current,
+            doorTargetsRef.current
           ).catch(() => {
             saveLocalLevelDraft(
               initialLevel.id,
               tilesRef.current,
               bgTilesRef.current,
               levelWidthRef.current,
-              fgTilesRef.current
+              fgTilesRef.current,
+              doorTargetsRef.current
             );
           });
         }
@@ -1555,8 +1536,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           return;
         }
         const num = Number(key);
-        if (num >= 1 && num <= 9 && TILE_CATALOG[num - 1]) {
-          setSelectedTool(TILE_CATALOG[num - 1].code);
+        const publicTiles = TILE_CATALOG.filter((t) => !t.secret);
+        if (num >= 1 && num <= 9 && publicTiles[num - 1]) {
+          setSelectedTool(publicTiles[num - 1].code);
           return;
         }
       }
@@ -1599,6 +1581,164 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     };
   }, [handleRestartRun, handleUndo, persistTilesNow, switchMode]);
 
+  const triggerLevelDoorWarp = useCallback(
+    async (target: LevelDoorTarget) => {
+      if (warpingRef.current) return;
+      warpingRef.current = true;
+      soundFX.playDoorWarp();
+      showNotice(`Entering "${target.levelTitle}"...`);
+      try {
+        let destination: LevelRecord | null = null;
+        if (!isLocalOnlyLevelId(target.levelId)) {
+          destination = await getLevelById(target.levelId);
+        }
+        if (!destination) {
+          const locals = readLocalOfflineLevels(profile.uid);
+          destination = locals.find((l) => l.id === target.levelId) ?? null;
+        }
+        if (destination && onWarpToLevelRef.current) {
+          onWarpToLevelRef.current(destination);
+          return;
+        }
+        warpingRef.current = false;
+        showNotice(`Could not find level "${target.levelTitle}".`);
+      } catch {
+        warpingRef.current = false;
+        showNotice(`Could not load "${target.levelTitle}".`);
+      }
+    },
+    [profile.uid, showNotice]
+  );
+
+  const triggerLevelDoorWarpRef = useRef(triggerLevelDoorWarp);
+  useEffect(() => {
+    triggerLevelDoorWarpRef.current = triggerLevelDoorWarp;
+  }, [triggerLevelDoorWarp]);
+
+  const checkPlayerInLevelDoor = useCallback((player: LocalPlayer) => {
+    if (
+      modeRef.current !== 'play' ||
+      player.finished ||
+      player.failed ||
+      warpingRef.current ||
+      player.runTime < 0.65
+    ) {
+      return;
+    }
+    const minTx = Math.floor((player.x - player.halfW * 0.7) / TILE_SIZE);
+    const maxTx = Math.floor((player.x + player.halfW * 0.7) / TILE_SIZE);
+    const minTy = Math.floor((player.y - player.halfH * 0.7) / TILE_SIZE);
+    const maxTy = Math.floor((player.y + player.halfH * 0.7) / TILE_SIZE);
+
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const key = tileKey(tx, ty);
+        if (tilesRef.current[key] === 'ld') {
+          const target = doorTargetsRef.current[key];
+          if (target) {
+            void triggerLevelDoorWarpRef.current(target);
+            return;
+          }
+        }
+      }
+    }
+  }, []);
+
+  const stepWaterDrops = useCallback(
+    (dt: number, player: LocalPlayer) => {
+      const drops = waterDropsRef.current;
+      if (drops.length === 0) return;
+      const worldW = levelWidthRef.current * TILE_SIZE;
+      const worldH = LEVEL_HEIGHT * TILE_SIZE;
+      const gravAccelX = player.gravX * 520;
+      const gravAccelY = player.gravY * 520;
+
+      for (let i = drops.length - 1; i >= 0; i--) {
+        const d = drops[i];
+        d.vx += gravAccelX * dt;
+        d.vy += gravAccelY * dt;
+        d.x += d.vx * dt;
+        d.y += d.vy * dt;
+        d.life -= dt;
+
+        const tx = Math.floor(d.x / TILE_SIZE);
+        const ty = Math.floor(d.y / TILE_SIZE);
+        const outOfBounds = d.x < -32 || d.x > worldW + 32 || d.y < -32 || d.y > worldH + 32;
+        const hitSolid = isSolidTile(tilesRef.current[tileKey(tx, ty)]);
+
+        if (d.life <= 0 || outOfBounds || hitSolid) {
+          if (hitSolid && !noGpu) {
+            spawnParticles(
+              particlesRef.current,
+              d.x,
+              d.y,
+              lowSpec ? 1 : 3,
+              '#7dd3fc',
+              75,
+              2.2
+            );
+          }
+          drops.splice(i, 1);
+        }
+      }
+    },
+    [lowSpec, noGpu]
+  );
+
+  const squirtWaterBurst = useCallback(
+    (targetWx: number, targetWy: number) => {
+      const player = playerRef.current;
+      const dx = targetWx - player.x;
+      const dy = targetWy - player.y;
+      const aimAngle =
+        Math.hypot(dx, dy) > 1 ? Math.atan2(dy, dx) : player.facing === 1 ? 0 : Math.PI;
+
+      if (Math.abs(dx) > 4) {
+        player.facing = dx >= 0 ? 1 : -1;
+      }
+      squirtRecoilRef.current = 1.0;
+
+      const nozzleX = player.x + Math.cos(aimAngle) * 18;
+      const nozzleY = player.y + Math.sin(aimAngle) * 18;
+      const dropCount = lowSpec || noGpu ? 4 : 6;
+      const maxDrops = lowSpec || noGpu ? 24 : 64;
+
+      for (let i = 0; i < dropCount; i++) {
+        const spread = (Math.random() - 0.5) * 0.28;
+        const speed = 360 + Math.random() * 140;
+        const angle = aimAngle + spread;
+        const maxLife = 0.85 + Math.random() * 0.45;
+        waterDropsRef.current.push({
+          x: nozzleX + (Math.random() - 0.5) * 3,
+          y: nozzleY + (Math.random() - 0.5) * 3,
+          vx: Math.cos(angle) * speed + player.vx * 0.2,
+          vy: Math.sin(angle) * speed + player.vy * 0.2,
+          life: maxLife,
+          maxLife,
+          radius: 2.6 + Math.random() * 1.8,
+        });
+      }
+
+      if (waterDropsRef.current.length > maxDrops) {
+        waterDropsRef.current.splice(0, waterDropsRef.current.length - maxDrops);
+      }
+
+      if (!noGpu) {
+        spawnParticles(
+          particlesRef.current,
+          nozzleX,
+          nozzleY,
+          lowSpec ? 2 : 4,
+          '#bae6fd',
+          80,
+          2.0
+        );
+      }
+      soundFX.playSquirt();
+    },
+    [lowSpec, noGpu]
+  );
+
   // Isolated Game Loop:
   // - Standard Mode: 60fps 2D offscreen + WebGL Pixel Shader Compositor
   // - Low-End PC Mode: 30fps half-res 2D canvas (zero WebGL)
@@ -1610,8 +1750,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       const tilesEl = noGpuTilesRef.current;
       const remotesEl = noGpuRemotesRef.current;
       const playerHostEl = noGpuPlayerContainerRef.current;
+      const effectsEl = noGpuEffectsRef.current;
       const hoverEl = noGpuHoverRef.current;
-      if (!viewportEl || !worldEl || !tilesEl || !remotesEl || !playerHostEl || !hoverEl) return;
+      if (!viewportEl || !worldEl || !tilesEl || !remotesEl || !playerHostEl || !effectsEl || !hoverEl) return;
 
       offscreenCanvasRef.current = null;
       compositorRef.current = null;
@@ -1703,20 +1844,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             void handleGoalReachedRef.current(player.finishTime);
           }
 
-          // Check placed Admin Level Doors in Play Mode
-          for (const door of adminDoorsRef.current) {
-            if (door.cooldown > 0) {
-              door.cooldown = Math.max(0, door.cooldown - dt);
-            } else if (
-              !warpingRef.current &&
-              Math.abs(player.x - door.x) < 20 &&
-              Math.abs(player.y - door.y) < 26
-            ) {
-              warpingRef.current = true;
-              onWarpToLevelRef.current(door.level);
-              break;
-            }
-          }
+          checkPlayerInLevelDoor(player);
+          stepWaterDrops(dt, player);
+          squirtRecoilRef.current = Math.max(0, squirtRecoilRef.current - dt * 8);
 
           const targetCamX = Math.max(0, Math.min(worldW - w, player.x - w * 0.5));
           const targetCamY = Math.max(0, Math.min(worldH - h, player.y - h * 0.5));
@@ -1746,30 +1876,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
           cam.x = Math.max(-w * 0.5, Math.min(worldW - w * 0.5, cam.x));
           cam.y = Math.max(-h * 0.5, Math.min(worldH - h * 0.5, cam.y));
-        }
-
-        // Step squirt gun water droplets
-        for (let i = waterDropsRef.current.length - 1; i >= 0; i--) {
-          const drop = waterDropsRef.current[i];
-          drop.vx += player.gravX * 560 * dt;
-          drop.vy += player.gravY * 560 * dt;
-          drop.vx *= 0.992;
-          drop.vy *= 0.992;
-          drop.x += drop.vx * dt;
-          drop.y += drop.vy * dt;
-          drop.life -= dt;
-          const dtx = Math.floor(drop.x / TILE_SIZE);
-          const dty = Math.floor(drop.y / TILE_SIZE);
-          if (
-            drop.life <= 0 ||
-            drop.x < 0 ||
-            drop.x > worldW ||
-            drop.y < 0 ||
-            drop.y > worldH ||
-            isSolidTile(tilesRef.current[tileKey(dtx, dty)])
-          ) {
-            waterDropsRef.current.splice(i, 1);
-          }
         }
 
         // Broadcast multiplayer presence
@@ -1835,6 +1941,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           renderNoGpuTilesToDom(tilesEl, tilesRef.current, {
             bgTiles: bgTilesRef.current,
             fgTiles: fgTilesRef.current,
+            doorTargets: doorTargetsRef.current,
             revealedFgKeys,
             isBuildMode: modeRef.current === 'build',
             collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
@@ -1858,6 +1965,44 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           });
         } else {
           localPlayerEl.style.display = 'none';
+        }
+
+        // Pure CPU HTML/DOM rendering for Squirt Gun & Water Drops (zero CSS transforms)
+        if (modeRef.current === 'play' && (squirtGunEnabledRef.current || waterDropsRef.current.length > 0)) {
+          const frag = document.createDocumentFragment();
+          if (squirtGunEnabledRef.current) {
+            const aimTarget = mouseWorldRef.current;
+            const aimAngle = aimTarget
+              ? Math.atan2(aimTarget.y - player.y, aimTarget.x - player.x)
+              : player.facing === 1
+              ? 0
+              : Math.PI;
+            const gunEl = document.createElement('div');
+            gunEl.style.position = 'absolute';
+            gunEl.style.left = `${Math.round(player.x + Math.cos(aimAngle) * 12 - 5)}px`;
+            gunEl.style.top = `${Math.round(player.y + Math.sin(aimAngle) * 12 - 4)}px`;
+            gunEl.style.width = '10px';
+            gunEl.style.height = '7px';
+            gunEl.style.backgroundColor = '#06b6d4';
+            gunEl.style.border = '1px solid #facc15';
+            gunEl.style.pointerEvents = 'none';
+            frag.appendChild(gunEl);
+          }
+          for (const d of waterDropsRef.current) {
+            const dropEl = document.createElement('div');
+            dropEl.style.position = 'absolute';
+            dropEl.style.left = `${Math.round(d.x - 3)}px`;
+            dropEl.style.top = `${Math.round(d.y - 3)}px`;
+            dropEl.style.width = '6px';
+            dropEl.style.height = '6px';
+            dropEl.style.borderRadius = '3px';
+            dropEl.style.backgroundColor = '#38bdf8';
+            dropEl.style.pointerEvents = 'none';
+            frag.appendChild(dropEl);
+          }
+          effectsEl.replaceChildren(frag);
+        } else if (effectsEl.childElementCount > 0) {
+          effectsEl.replaceChildren();
         }
 
         // Remote players & builder cursors (velocity-assisted smoothing)
@@ -1988,52 +2133,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           hoverEl.style.display = 'none';
         }
 
-        // Render No GPU water drops & placed Admin Level Doors (pure left/top divs, zero CSS transforms)
-        const effectsEl = noGpuEffectsRef.current;
-        if (effectsEl) {
-          const frag = document.createDocumentFragment();
-          for (const door of adminDoorsRef.current) {
-            const el = document.createElement('div');
-            el.style.position = 'absolute';
-            el.style.left = `${Math.round(door.x - 14)}px`;
-            el.style.top = `${Math.round(door.y - 24)}px`;
-            el.style.width = '28px';
-            el.style.height = '38px';
-            el.style.boxSizing = 'border-box';
-            el.style.backgroundColor = '#312e81';
-            el.style.border = '3px solid #c4b5fd';
-            el.style.zIndex = '2';
-            const tag = document.createElement('div');
-            tag.style.position = 'absolute';
-            tag.style.left = '-26px';
-            tag.style.top = '-18px';
-            tag.style.width = '80px';
-            tag.style.textAlign = 'center';
-            tag.style.backgroundColor = '#0f172a';
-            tag.style.color = '#e9d5ff';
-            tag.style.fontSize = '9px';
-            tag.style.fontWeight = '700';
-            tag.style.overflow = 'hidden';
-            tag.style.whiteSpace = 'nowrap';
-            tag.textContent = door.level.title;
-            el.appendChild(tag);
-            frag.appendChild(el);
-          }
-          for (const drop of waterDropsRef.current) {
-            const el = document.createElement('div');
-            const size = Math.max(4, Math.round(drop.radius * 2));
-            el.style.position = 'absolute';
-            el.style.left = `${Math.round(drop.x - size * 0.5)}px`;
-            el.style.top = `${Math.round(drop.y - size * 0.5)}px`;
-            el.style.width = `${size}px`;
-            el.style.height = `${size}px`;
-            el.style.backgroundColor = '#38bdf8';
-            el.style.zIndex = '5';
-            frag.appendChild(el);
-          }
-          effectsEl.replaceChildren(frag);
-        }
-
         rafId = window.requestAnimationFrame(tickNoGpu);
       };
 
@@ -2044,6 +2143,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         remoteEls.clear();
         remotesEl.replaceChildren();
         playerHostEl.replaceChildren();
+        effectsEl.replaceChildren();
       };
     }
 
@@ -2180,20 +2280,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           void handleGoalReachedRef.current(player.finishTime);
         }
 
-        // Check placed Admin Level Doors in Play Mode
-        for (const door of adminDoorsRef.current) {
-          if (door.cooldown > 0) {
-            door.cooldown = Math.max(0, door.cooldown - dt);
-          } else if (
-            !warpingRef.current &&
-            Math.abs(player.x - door.x) < 20 &&
-            Math.abs(player.y - door.y) < 26
-          ) {
-            warpingRef.current = true;
-            onWarpToLevelRef.current(door.level);
-            break;
-          }
-        }
+        checkPlayerInLevelDoor(player);
+        stepWaterDrops(dt, player);
+        squirtRecoilRef.current = Math.max(0, squirtRecoilRef.current - dt * 8);
 
         // Smooth predictive camera tracking
         const lookAheadX = player.vx * 0.16;
@@ -2243,35 +2332,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           p.vy *= 0.92;
           p.life -= dt;
           if (p.life <= 0) particlesRef.current.splice(i, 1);
-        }
-      }
-
-      // Step squirt gun water droplets with room gravity & solid splash impact
-      for (let i = waterDropsRef.current.length - 1; i >= 0; i--) {
-        const drop = waterDropsRef.current[i];
-        drop.vx += player.gravX * 560 * dt;
-        drop.vy += player.gravY * 560 * dt;
-        drop.vx *= 0.992;
-        drop.vy *= 0.992;
-        drop.x += drop.vx * dt;
-        drop.y += drop.vy * dt;
-        drop.life -= dt;
-
-        const dtx = Math.floor(drop.x / TILE_SIZE);
-        const dty = Math.floor(drop.y / TILE_SIZE);
-        const hitSolid = isSolidTile(tilesRef.current[tileKey(dtx, dty)]);
-        if (
-          drop.life <= 0 ||
-          hitSolid ||
-          drop.x < 0 ||
-          drop.x > worldW ||
-          drop.y < 0 ||
-          drop.y > worldH
-        ) {
-          if (hitSolid && !lowSpec) {
-            spawnParticles(particlesRef.current, drop.x, drop.y, 3, '#7dd3fc', 75, 2.1);
-          }
-          waterDropsRef.current.splice(i, 1);
         }
       }
 
@@ -2376,6 +2436,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         springTimers: springTimersRef.current,
         lowSpec,
         fgTiles: fgTilesRef.current,
+        doorTargets: doorTargetsRef.current,
         goalLocked:
           modeRef.current === 'play' &&
           requireAllCoinsRef.current &&
@@ -2484,11 +2545,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
 
-      // Draw placed Admin Level Doors (behind players so you walk into them)
-      for (const door of adminDoorsRef.current) {
-        drawAdminLevelDoor(ctx, door, elapsedTime, lowSpec);
-      }
-
       // Draw Local Player Character in Play Mode (under secret foreground covers!)
       if (modeRef.current === 'play') {
         const myEmote =
@@ -2513,18 +2569,19 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           lowSpec,
         });
 
+        // Draw Admin Squirt Gun held by the player when toggled on
         if (squirtGunEnabledRef.current) {
-          const mw = mouseWorldRef.current;
-          const aimAngle = mw
-            ? Math.atan2(mw.y - player.y, mw.x - player.x)
-            : player.facing >= 0
+          const aimPt = mouseWorldRef.current;
+          const aimAngle = aimPt
+            ? Math.atan2(aimPt.y - player.y, aimPt.x - player.x)
+            : player.facing === 1
             ? 0
             : Math.PI;
-          drawSquirtGun(ctx, player.x, player.y, aimAngle, lowSpec);
+          drawSquirtGun(ctx, player.x, player.y, aimAngle, squirtRecoilRef.current, lowSpec);
         }
       }
 
-      // Draw squirt gun water droplets
+      // Draw active Squirt Gun water drops
       for (const drop of waterDropsRef.current) {
         drawWaterDrop(ctx, drop, lowSpec);
       }
@@ -2645,13 +2702,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           ctx.globalAlpha = 1;
           ctx.strokeStyle = '#38bdf8';
         } else {
-          ctx.globalAlpha = 0.52;
+          ctx.globalAlpha = tool === 'ld' ? 0.78 : 0.52;
           drawTile(ctx, tilesRef.current, hx, hy, tool, elapsedTime, {
             lowSpec,
             fgTiles: fgTilesRef.current,
+            doorPreviewTitle: tool === 'ld' ? activeDoorTargetRef.current?.levelTitle : undefined,
           });
           ctx.globalAlpha = 1;
-          ctx.strokeStyle = '#34d399';
+          ctx.strokeStyle = tool === 'ld' ? '#a78bfa' : '#34d399';
         }
         ctx.lineWidth = 2;
         ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
@@ -2675,9 +2733,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       window.removeEventListener('resize', resize);
       compositor?.dispose();
     };
-  }, [lowSpec, noGpu, profile.avatarColor, profile.username]);
+  }, [
+    checkPlayerInLevelDoor,
+    lowSpec,
+    noGpu,
+    profile.avatarColor,
+    profile.username,
+    stepWaterDrops,
+  ]);
 
-  // Viewport pointer interaction for Build Mode painting/erasing/panning & Play Mode Squirt Gun
+  // Viewport pointer interaction for Build Mode painting/panning & Play Mode Squirt Gun
   const getWorldPointFromEvent = (e: React.PointerEvent<HTMLElement>) => {
     const surface = noGpu ? noGpuViewportRef.current : displayCanvasRef.current;
     if (!surface) return null;
@@ -2701,16 +2766,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    const worldPt = getWorldPointFromEvent(e);
+    if (worldPt) {
+      mouseWorldRef.current = worldPt;
+    }
+
     if (modeRef.current !== 'build') {
-      if (squirtGunEnabledRef.current && !adminMenuOpenRef.current && e.button === 0) {
-        const pt = getWorldPointFromEvent(e);
-        if (pt) {
-          mouseWorldRef.current = pt;
-          squirtWaterBurst(pt.x, pt.y);
-        }
+      if (squirtGunEnabledRef.current && !adminMenuOpenRef.current && e.button === 0 && worldPt) {
+        squirtWaterBurst(worldPt.x, worldPt.y);
       }
       return;
     }
+
     e.currentTarget.setPointerCapture(e.pointerId);
 
     const ps = pointerStateRef.current;
@@ -2798,7 +2865,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       ? BG_TILE_CATALOG
       : paletteTab === 'foreground'
       ? FG_TILE_CATALOG
-      : TILE_CATALOG.filter((t) => t.category === paletteTab);
+      : TILE_CATALOG.filter((t) => !t.secret && t.category === paletteTab);
   const shaderLabel =
     shaderMode === 'subtle' ? 'Pixel: Subtle' : shaderMode === 'crisp' ? 'Pixel: Crisp' : 'Pixel: Off';
 
@@ -2836,7 +2903,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           >
             <div ref={noGpuTilesRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
             <div ref={noGpuRemotesRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
-            <div ref={noGpuEffectsRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
             <div
               ref={noGpuHoverRef}
               style={{
@@ -2850,6 +2916,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               }}
             />
             <div ref={noGpuPlayerContainerRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+            <div ref={noGpuEffectsRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 7 }} />
           </div>
         </div>
       ) : (
@@ -3251,6 +3318,30 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 </div>
               </div>
 
+              {selectedTool === 'ld' && (
+                <div className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-violet-950/80 border border-violet-400/50 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <TileSwatch code="ld" size={20} noGpu={noGpu} />
+                    <DoorOpen className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                    <span className="text-violet-200 font-semibold truncate">
+                      Secret Block: Level Door →{' '}
+                      <strong className="text-white">
+                        {activeDoorTarget?.levelTitle ?? 'Pick a level'}
+                      </strong>
+                    </span>
+                  </div>
+                  {onOpenAdminMenu && (
+                    <button
+                      type="button"
+                      onClick={onOpenAdminMenu}
+                      className="px-2.5 py-1 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 font-bold text-[11px] shrink-0 transition-colors cursor-pointer"
+                    >
+                      Change Level
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                 {filteredPalette.map((item) => {
                   const active = selectedTool === item.code;
@@ -3280,6 +3371,15 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               <span className="hidden sm:inline text-[11px] text-slate-400 font-mono-num">
                 WASD Move · S/↓ Drop · Space Jump · R Restart{canEdit ? ' · Tab Build' : ''}
               </span>
+              {squirtGunEnabled && (
+                <>
+                  <div className="hidden sm:block h-3.5 w-px bg-slate-800" />
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-300">
+                    <Droplets className="w-3.5 h-3.5" />
+                    <span>Click to Squirt</span>
+                  </span>
+                </>
+              )}
               <div className="hidden sm:block h-3.5 w-px bg-slate-800" />
               <div className="flex items-center gap-1">
                 {EMOTE_OPTIONS.map((em) => (

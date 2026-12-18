@@ -1,15 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { LevelRecord, LevelTheme, PlayerProfile } from '../types/game';
+import { LevelDoorTarget, LevelRecord, LevelTheme, PlayerProfile } from '../types/game';
 import { fetchAllLevelsForAdmin, isLocalOnlyLevelId } from '../lib/levelService';
+import { TileSwatch } from './TileSwatch';
 import {
   DoorOpen,
   Droplets,
+  Hammer,
   Loader2,
   RefreshCw,
   Search,
   Shield,
-  Sparkles,
-  Trash2,
   X,
 } from 'lucide-react';
 
@@ -17,13 +17,14 @@ interface AdminMenuModalProps {
   open: boolean;
   profile: PlayerProfile;
   inLevel: boolean;
+  canEditCurrentLevel: boolean;
   currentLevelId?: string | null;
   squirtGunEnabled: boolean;
-  placedDoorCount: number;
+  activeDoorTarget: LevelDoorTarget | null;
+  noGpu?: boolean;
   onToggleSquirtGun: (enabled: boolean) => void;
+  onEquipLevelDoor: (level: LevelRecord) => void;
   onWarpToLevel: (level: LevelRecord) => void;
-  onSpawnLevelDoor?: (level: LevelRecord) => void;
-  onClearLevelDoors?: () => void;
   onClose: () => void;
 }
 
@@ -38,13 +39,14 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
   open,
   profile,
   inLevel,
+  canEditCurrentLevel,
   currentLevelId,
   squirtGunEnabled,
-  placedDoorCount,
+  activeDoorTarget,
+  noGpu = false,
   onToggleSquirtGun,
+  onEquipLevelDoor,
   onWarpToLevel,
-  onSpawnLevelDoor,
-  onClearLevelDoors,
   onClose,
 }) => {
   const [levels, setLevels] = useState<LevelRecord[]>([]);
@@ -161,47 +163,45 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
             </div>
           </section>
 
-          {/* Level Door Section */}
+          {/* Secret Editor Block: Level Door */}
           <section className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <DoorOpen className="w-4 h-4 text-violet-300" />
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                  Level Door
+                <TileSwatch code="ld" size={22} noGpu={noGpu} />
+                <span className="text-[11px] font-bold uppercase tracking-wider text-violet-300">
+                  Level Door — Secret Editor Block
                 </span>
                 <span className="text-[11px] font-mono-num text-slate-500">
-                  ({filteredLevels.length} {filteredLevels.length === 1 ? 'level' : 'levels'})
+                  ({filteredLevels.length})
                 </span>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                {inLevel && placedDoorCount > 0 && onClearLevelDoors && (
-                  <button
-                    type="button"
-                    onClick={onClearLevelDoors}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-950/70 hover:bg-rose-900/70 border border-rose-500/40 text-[11px] font-semibold text-rose-200 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    <span>Clear Doors ({placedDoorCount})</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void loadLevels()}
-                  disabled={loading}
-                  title="Refresh level list"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 disabled:opacity-50 transition-colors cursor-pointer"
-                >
-                  <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => void loadLevels()}
+                disabled={loading}
+                title="Refresh level list"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
             </div>
 
             <p className="text-xs text-slate-400">
-              Choose any level in the game to warp straight into it
-              {inLevel ? ', or place a glowing Level Door right in front of you.' : '.'}
+              {inLevel && canEditCurrentLevel
+                ? 'Choose any level below to equip the secret Level Door block in your level editor. Players who walk into the placed door are brought straight to that level.'
+                : 'Choose any level below to open it, or enter an editable level to paint secret Level Door blocks in the level editor.'}
             </p>
+
+            {activeDoorTarget && inLevel && canEditCurrentLevel && (
+              <div className="px-3 py-2 rounded-lg bg-violet-950/60 border border-violet-400/40 text-xs text-violet-200 flex items-center justify-between gap-2">
+                <span className="truncate">
+                  Active door destination:{' '}
+                  <strong className="text-white">{activeDoorTarget.levelTitle}</strong>
+                </span>
+              </div>
+            )}
 
             {/* Search bar */}
             <div className="relative">
@@ -230,10 +230,13 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
                 filteredLevels.map((lvl) => {
                   const isCurrent = currentLevelId === lvl.id;
                   const isLocal = isLocalOnlyLevelId(lvl.id);
+                  const isSelectedTarget = activeDoorTarget?.levelId === lvl.id;
                   return (
                     <div
                       key={lvl.id}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-900/70 transition-colors"
+                      className={`px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
+                        isSelectedTarget ? 'bg-violet-950/40' : 'hover:bg-slate-900/70'
+                      }`}
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
@@ -258,24 +261,25 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {inLevel && onSpawnLevelDoor && (
+                        {inLevel && canEditCurrentLevel && (
                           <button
                             type="button"
-                            onClick={() => onSpawnLevelDoor(lvl)}
-                            title="Spawn a glowing Level Door in front of your character"
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-200 text-xs font-semibold transition-colors cursor-pointer"
+                            onClick={() => onEquipLevelDoor(lvl)}
+                            title="Equip the secret Level Door block in the editor linked to this level"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
                           >
-                            <Sparkles className="w-3.5 h-3.5" />
-                            <span>Place Door</span>
+                            <Hammer className="w-3.5 h-3.5" />
+                            <span>Use Door Block</span>
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() => onWarpToLevel(lvl)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
+                          title="Enter this level immediately"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
                         >
-                          <DoorOpen className="w-3.5 h-3.5" />
-                          <span>Enter</span>
+                          <DoorOpen className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Go</span>
                         </button>
                       </div>
                     </div>

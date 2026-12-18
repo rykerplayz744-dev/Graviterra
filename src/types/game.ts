@@ -19,7 +19,8 @@ export type TileCode =
   | 'c'  // Star Coin
   | 'ch' // Checkpoint Flag
   | 'st' // Player Spawn
-  | 'go'; // Goal Portal
+  | 'go' // Goal Portal
+  | 'ld'; // Secret Admin Level Door
 
 export type BgTileCode =
   | 'bg_s' // Recessed Carved Stone Wall
@@ -57,6 +58,7 @@ export interface TileMeta {
   connectGroup?: string;
   accentColor: string;
   description: string;
+  secret?: boolean;
 }
 
 export interface BgTileMeta {
@@ -227,6 +229,17 @@ export const TILE_CATALOG: TileMeta[] = [
     connects: false,
     accentColor: '#f59e0b',
     description: 'Touch this portal to clear the level',
+  },
+  {
+    code: 'ld',
+    name: 'Level Door',
+    shortLabel: 'Level Door',
+    category: 'interactive',
+    solid: false,
+    connects: false,
+    accentColor: '#a78bfa',
+    description: 'Secret admin door that brings players straight into a chosen level',
+    secret: true,
   },
 ];
 
@@ -416,6 +429,11 @@ export interface PlayerProfile {
   levelsCreated: number;
 }
 
+export interface LevelDoorTarget {
+  levelId: string;
+  levelTitle: string;
+}
+
 export interface LevelRecord {
   id: string;
   title: string;
@@ -432,6 +450,7 @@ export interface LevelRecord {
   tiles: Record<string, TileCode>;
   bgTiles: Record<string, BgTileCode>;
   fgTiles?: Record<string, FgTileCode>;
+  doorTargets?: Record<string, LevelDoorTarget>;
   playCount: number;
   bestTimeMs?: number | null;
   bestTimePlayerId?: string | null;
@@ -478,6 +497,7 @@ export interface TilePatch {
   y: number;
   code: AnyTileCode | null;
   layer: TileLayer;
+  doorTarget?: LevelDoorTarget | null;
   byUid: string;
   byName: string;
 }

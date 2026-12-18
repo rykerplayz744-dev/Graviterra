@@ -7,13 +7,12 @@ import {
   getLevelById,
 } from './lib/levelService';
 import { PerfMode, readPerfModeCookie, writePerfModeCookie } from './lib/preferences';
-import { LevelRecord, PlayerProfile } from './types/game';
+import { LevelDoorTarget, LevelRecord, PlayerProfile } from './types/game';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
 import { LobbyScreen } from './components/LobbyScreen';
 import { GameWorkspace } from './components/GameWorkspace';
 import { AdminMenuModal } from './components/AdminMenuModal';
-import { soundFX } from './engine/sound';
 import { Loader2 } from 'lucide-react';
 
 export default function App() {
@@ -29,14 +28,11 @@ export default function App() {
   const [startPlayMode, setStartPlayMode] = useState<boolean>(false);
   const [warpNonce, setWarpNonce] = useState<number>(0);
 
-  // Admin Menu (R-Ctrl) state
-  const [adminMenuOpen, setAdminMenuOpen] = useState<boolean>(false);
-  const [squirtGunEnabled, setSquirtGunEnabled] = useState<boolean>(false);
-  const [placedDoorCount, setPlacedDoorCount] = useState<number>(0);
-  const adminDoorHandlersRef = useRef<{
-    spawn: (level: LevelRecord) => void;
-    clear: () => void;
-  } | null>(null);
+  // Admin Menu state (opened with Right Control)
+  const [adminMenuOpen, setAdminMenuOpen] = useState(false);
+  const [squirtGunEnabled, setSquirtGunEnabled] = useState(false);
+  const [activeDoorTarget, setActiveDoorTarget] = useState<LevelDoorTarget | null>(null);
+  const equipLevelDoorHandlerRef = useRef<((level: LevelRecord) => void) | null>(null);
 
   const handleChangePerfMode = (next: PerfMode) => {
     setPerfMode(next);
@@ -74,12 +70,13 @@ export default function App() {
     };
   }, []);
 
-  // Global Right-Ctrl (R-Ctrl) shortcut to toggle Admin Menu anywhere once signed in
+  // Global Right-Ctrl shortcut to toggle the Admin Menu (and Escape to close it)
   useEffect(() => {
     if (!user || !profile) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'ControlRight' || (e.key === 'Control' && e.location === 2)) {
-        if (e.repeat) return;
+      const isRightCtrl =
+        e.code === 'ControlRight' || (e.key === 'Control' && e.location === 2);
+      if (isRightCtrl && !e.repeat) {
         e.preventDefault();
         setAdminMenuOpen((prev) => !prev);
         return;
@@ -145,7 +142,6 @@ export default function App() {
   const handleOpenLevel = useCallback((level: LevelRecord, playMode: boolean) => {
     setActiveLevel(level);
     setStartPlayMode(playMode);
-    setPlacedDoorCount(0);
     setWarpNonce((n) => n + 1);
     const url = new URL(window.location.href);
     url.searchParams.set('level', level.id);
@@ -154,28 +150,37 @@ export default function App() {
 
   const handleWarpToLevel = useCallback(
     (level: LevelRecord) => {
-      soundFX.playDoorWarp();
       setAdminMenuOpen(false);
       handleOpenLevel(level, true);
     },
     [handleOpenLevel]
   );
 
-  const handleRegisterAdminDoorHandlers = useCallback(
-    (handlers: { spawn: (level: LevelRecord) => void; clear: () => void } | null) => {
-      adminDoorHandlersRef.current = handlers;
-      if (!handlers) setPlacedDoorCount(0);
+  const handleEquipLevelDoor = useCallback((level: LevelRecord) => {
+    setActiveDoorTarget({ levelId: level.id, levelTitle: level.title });
+    equipLevelDoorHandlerRef.current?.(level);
+    setAdminMenuOpen(false);
+  }, []);
+
+  const handleRegisterEquipLevelDoor = useCallback(
+    (handler: ((level: LevelRecord) => void) | null) => {
+      equipLevelDoorHandlerRef.current = handler;
     },
     []
   );
 
   const handleExitLobby = useCallback(() => {
     setActiveLevel(null);
-    setPlacedDoorCount(0);
     const url = new URL(window.location.href);
     url.searchParams.delete('level');
     window.history.replaceState({}, '', url.toString());
   }, []);
+
+  const canEditCurrentLevel = Boolean(
+    activeLevel &&
+      profile &&
+      (activeLevel.ownerId === profile.uid || (activeLevel.isPublic && activeLevel.allowCollab))
+  );
 
   if (!authReady || (user && loadingProfile && !profile)) {
     return (
@@ -196,16 +201,17 @@ export default function App() {
         />
       ) : activeLevel ? (
         <GameWorkspace
-          key={`${activeLevel.id}_${warpNonce}`}
+          key={`${activeLevel.id}-${warpNonce}`}
           initialLevel={activeLevel}
           profile={profile}
           startInPlayMode={startPlayMode}
           perfMode={perfMode}
           squirtGunEnabled={squirtGunEnabled}
           adminMenuOpen={adminMenuOpen}
+          activeDoorTarget={activeDoorTarget}
+          onOpenAdminMenu={() => setAdminMenuOpen(true)}
           onWarpToLevel={handleWarpToLevel}
-          onRegisterAdminDoorHandlers={handleRegisterAdminDoorHandlers}
-          onPlacedDoorCountChange={setPlacedDoorCount}
+          onRegisterEquipLevelDoor={handleRegisterEquipLevelDoor}
           onExitLobby={handleExitLobby}
         />
       ) : (
@@ -225,18 +231,14 @@ export default function App() {
           open={adminMenuOpen}
           profile={profile}
           inLevel={Boolean(activeLevel)}
+          canEditCurrentLevel={canEditCurrentLevel}
           currentLevelId={activeLevel?.id ?? null}
           squirtGunEnabled={squirtGunEnabled}
-          placedDoorCount={placedDoorCount}
+          activeDoorTarget={activeDoorTarget}
+          noGpu={perfMode === 'nogpu'}
           onToggleSquirtGun={setSquirtGunEnabled}
+          onEquipLevelDoor={handleEquipLevelDoor}
           onWarpToLevel={handleWarpToLevel}
-          onSpawnLevelDoor={(lvl) => {
-            adminDoorHandlersRef.current?.spawn(lvl);
-            setAdminMenuOpen(false);
-          }}
-          onClearLevelDoors={() => {
-            adminDoorHandlersRef.current?.clear();
-          }}
           onClose={() => setAdminMenuOpen(false)}
         />
       )}

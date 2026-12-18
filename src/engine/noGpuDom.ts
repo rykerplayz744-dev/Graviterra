@@ -1,6 +1,7 @@
 import {
   BgTileCode,
   FgTileCode,
+  LevelDoorTarget,
   LevelTheme,
   TILE_SIZE,
   TileCode,
@@ -29,6 +30,7 @@ export function renderNoGpuTilesToDom(
   options?: {
     bgTiles?: Record<string, BgTileCode>;
     fgTiles?: Record<string, FgTileCode>;
+    doorTargets?: Record<string, LevelDoorTarget>;
     revealedFgKeys?: Set<string>;
     isBuildMode?: boolean;
     collectedCoins?: Set<string>;
@@ -206,6 +208,30 @@ export function renderNoGpuTilesToDom(
       } else {
         style.backgroundColor = '#fef08a';
         style.border = '4px solid #f59e0b';
+      }
+    } else if (code === 'ld') {
+      style.left = `${pos.x * TILE_SIZE + 4}px`;
+      style.top = `${pos.y * TILE_SIZE + 2}px`;
+      style.width = '24px';
+      style.height = '30px';
+      style.backgroundColor = '#1e1b4b';
+      style.border = '3px solid #c4b5fd';
+      const doorTitle = options?.doorTargets?.[key]?.levelTitle;
+      if (doorTitle) {
+        const tag = document.createElement('div');
+        tag.style.position = 'absolute';
+        tag.style.left = '-28px';
+        tag.style.top = '-16px';
+        tag.style.width = '80px';
+        tag.style.textAlign = 'center';
+        tag.style.backgroundColor = '#0f172a';
+        tag.style.color = '#e9d5ff';
+        tag.style.fontSize = '9px';
+        tag.style.fontWeight = '700';
+        tag.style.overflow = 'hidden';
+        tag.style.whiteSpace = 'nowrap';
+        tag.textContent = doorTitle;
+        el.appendChild(tag);
       }
     }
 
