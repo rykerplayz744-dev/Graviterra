@@ -39,6 +39,7 @@ import { soundFX } from '../engine/sound';
 import {
   incrementLevelPlays,
   saveLevelTiles,
+  setLevelAllowCollab,
   submitFastestClear,
   subscribeToLevelDocument,
   updateLevelSettings,
@@ -69,6 +70,7 @@ import {
   Sparkles,
   Trophy,
   Undo2,
+  Unlock,
   Users,
   Volume2,
   VolumeX,
@@ -138,6 +140,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     Boolean(initialLevel.requireAllCoins)
   );
   const [savingSettings, setSavingSettings] = useState(false);
+  const [togglingCollab, setTogglingCollab] = useState(false);
   const [newRecordAchieved, setNewRecordAchieved] = useState(false);
 
   const [hud, setHud] = useState<HudTelemetry>({
@@ -175,6 +178,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const selectedToolRef = useRef<EditorTool>(selectedTool);
   const shaderModeRef = useRef<ShaderMode>(shaderMode);
   const canEditRef = useRef<boolean>(canEdit);
+  const allowCollabRef = useRef<boolean>(Boolean(initialLevel.allowCollab));
+  const ownerIdRef = useRef<string>(initialLevel.ownerId);
   const lastGoalLockedNoticeRef = useRef<number>(0);
 
   const playerRef = useRef<LocalPlayer>(createLocalPlayer(initialLevel.tiles));
@@ -214,6 +219,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const mpSessionRef = useRef<MultiplayerSession | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const maxWaitTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef<boolean>(false);
+  const pendingSaveAfterFlightRef = useRef<boolean>(false);
   const localDirtyRef = useRef<boolean>(false);
   const noticeTimerRef = useRef<number | null>(null);
 
@@ -231,11 +239,27 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     canEditRef.current = canEdit;
   }, [canEdit]);
   useEffect(() => {
+    allowCollabRef.current = Boolean(levelMeta.allowCollab);
+    ownerIdRef.current = levelMeta.ownerId;
+  }, [levelMeta.allowCollab, levelMeta.ownerId]);
+  useEffect(() => {
     themeRef.current = levelMeta.theme;
   }, [levelMeta.theme]);
   useEffect(() => {
     requireAllCoinsRef.current = Boolean(levelMeta.requireAllCoins);
   }, [levelMeta.requireAllCoins]);
+
+  // Immediately exit Build Mode if the level creator disables editing for other players
+  useEffect(() => {
+    if (!canEdit && mode === 'build') {
+      modeRef.current = 'play';
+      setMode('play');
+      pointerStateRef.current.painting = false;
+      pointerStateRef.current.erasing = false;
+      resetPlayerToStart(playerRef.current, tilesRef.current);
+      setBannerNotice('The level creator turned off editing for other players.');
+    }
+  }, [canEdit, mode]);
 
   const recountCoins = useCallback(() => {
     let count = 0;
@@ -259,11 +283,28 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    if (maxWaitTimerRef.current !== null) {
+      window.clearTimeout(maxWaitTimerRef.current);
+      maxWaitTimerRef.current = null;
+    }
+    if (saveInFlightRef.current) {
+      pendingSaveAfterFlightRef.current = true;
+      return;
+    }
+
+    saveInFlightRef.current = true;
+    const versionAtStart = tileVersionRef.current;
+    const tilesSnapshot = { ...tilesRef.current };
     setSaveStatus('saving');
     try {
-      await saveLevelTiles(initialLevel.id, tilesRef.current);
-      localDirtyRef.current = false;
-      setSaveStatus('saved');
+      await saveLevelTiles(initialLevel.id, tilesSnapshot);
+      const hasNewerEdits = tileVersionRef.current !== versionAtStart;
+      if (!hasNewerEdits) {
+        localDirtyRef.current = false;
+        setSaveStatus('saved');
+      } else {
+        pendingSaveAfterFlightRef.current = true;
+      }
       setLevelMeta((prev) =>
         prev.bestTimeMs == null
           ? prev
@@ -277,6 +318,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     } catch {
       setSaveStatus('dirty');
       showNotice('Could not save changes to server.');
+    } finally {
+      saveInFlightRef.current = false;
+      if (pendingSaveAfterFlightRef.current) {
+        pendingSaveAfterFlightRef.current = false;
+        void persistTilesNow();
+      }
     }
   }, [initialLevel.id, showNotice]);
 
@@ -289,7 +336,17 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
     saveTimerRef.current = window.setTimeout(() => {
       void persistTilesNow();
-    }, 1500);
+    }, 220);
+
+    // Ensure continuous painting/erasing flushes live to players every 350ms
+    if (maxWaitTimerRef.current === null) {
+      maxWaitTimerRef.current = window.setTimeout(() => {
+        maxWaitTimerRef.current = null;
+        if (localDirtyRef.current) {
+          void persistTilesNow();
+        }
+      }, 350);
+    }
   }, [persistTilesNow]);
 
   const applyTileChange = useCallback(
@@ -356,6 +413,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       }
 
       recountCoins();
+      if (!broadcast && modeRef.current === 'play') {
+        setHud((prev) =>
+          prev.totalCoins === totalCoinsRef.current
+            ? prev
+            : { ...prev, totalCoins: totalCoinsRef.current }
+        );
+      }
       setLevelMeta((prev) =>
         prev.bestTimeMs == null
           ? prev
@@ -525,6 +589,26 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
   };
 
+  const handleQuickToggleAllowCollab = async () => {
+    if (!isOwner || togglingCollab) return;
+    const nextAllow = !levelMeta.allowCollab;
+    setTogglingCollab(true);
+    try {
+      await setLevelAllowCollab(levelMeta.id, nextAllow);
+      setLevelMeta((prev) => ({ ...prev, allowCollab: nextAllow }));
+      setEditCollab(nextAllow);
+      showNotice(
+        nextAllow
+          ? 'Other players can now edit this level.'
+          : 'Editing locked — only you can edit this level.'
+      );
+    } catch {
+      showNotice('Could not update editing permission.');
+    } finally {
+      setTogglingCollab(false);
+    }
+  };
+
   // Increment play count once on entry if public
   useEffect(() => {
     if (initialLevel.isPublic) {
@@ -543,6 +627,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           tilesRef.current = { ...updated.tiles };
           tileVersionRef.current += 1;
           recountCoins();
+          if (modeRef.current === 'play') {
+            setHud((prev) =>
+              prev.totalCoins === totalCoinsRef.current
+                ? prev
+                : { ...prev, totalCoins: totalCoinsRef.current }
+            );
+          }
         }
       },
       () => {
@@ -560,6 +651,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         setOnlinePeers(Array.from(playersMap.values()));
       },
       onTilePatch: (patch: TilePatch) => {
+        if (!allowCollabRef.current && patch.byUid && patch.byUid !== ownerIdRef.current) {
+          return;
+        }
         applyTileChange(patch.x, patch.y, patch.code, false);
       },
       onSyncPlaytest: (byName) => {
@@ -578,6 +672,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
+      }
+      if (maxWaitTimerRef.current !== null) {
+        window.clearTimeout(maxWaitTimerRef.current);
       }
       session.dispose();
       mpSessionRef.current = null;
@@ -868,10 +965,38 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           localPlayerEl.style.display = 'none';
         }
 
-        // Remote players & builder cursors
+        // Remote players & builder cursors (velocity-assisted smoothing)
+        const nowMs = Date.now();
         const activeUids = new Set<string>();
         for (const [uid, peer] of remotePlayersRef.current) {
           activeUids.add(uid);
+          const ageSec =
+            peer.mode === 'play'
+              ? Math.max(0, Math.min(0.22, (nowMs - peer.lastSeen) / 1000))
+              : 0;
+          const targetX = peer.x + peer.vx * ageSec;
+          const targetY = peer.y + peer.vy * ageSec;
+          const targetA = getTargetAngleForGravity(peer.gravX, peer.gravY);
+
+          let vis = remoteVisualsRef.current.get(uid);
+          if (!vis) {
+            vis = { x: targetX, y: targetY, angle: targetA };
+            remoteVisualsRef.current.set(uid, vis);
+          } else {
+            const dx = targetX - vis.x;
+            const dy = targetY - vis.y;
+            if (dx * dx + dy * dy > 240 * 240) {
+              vis.x = targetX;
+              vis.y = targetY;
+              vis.angle = targetA;
+            } else {
+              const blend = Math.min(1, dt * 20);
+              vis.x += dx * blend;
+              vis.y += dy * blend;
+              vis.angle += (targetA - vis.angle) * blend;
+            }
+          }
+
           let entry = remoteEls.get(uid);
           if (!entry || entry.mode !== peer.mode) {
             if (entry) entry.el.remove();
@@ -907,8 +1032,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
           if (peer.mode === 'play') {
             updateNoGpuPlayerDom(entry.el, {
-              x: peer.x,
-              y: peer.y,
+              x: vis.x,
+              y: vis.y,
               gravX: peer.gravX,
               gravY: peer.gravY,
               facing: peer.facing,
@@ -927,6 +1052,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           if (!activeUids.has(uid)) {
             entry.el.remove();
             remoteEls.delete(uid);
+          }
+        }
+        for (const uid of remoteVisualsRef.current.keys()) {
+          if (!activeUids.has(uid)) {
+            remoteVisualsRef.current.delete(uid);
           }
         }
 
@@ -1226,21 +1356,42 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       // Render Remote Players (both active runners AND live builder cursors!)
       const nowMs = Date.now();
+      for (const uid of remoteVisualsRef.current.keys()) {
+        if (!remotePlayersRef.current.has(uid)) {
+          remoteVisualsRef.current.delete(uid);
+        }
+      }
       for (const [uid, peer] of remotePlayersRef.current) {
-        // Interpolate remote player position smoothly
+        // Velocity-assisted prediction (capped to 0.22s) + fast smooth catch-up
+        const ageSec =
+          peer.mode === 'play'
+            ? Math.max(0, Math.min(0.22, (nowMs - peer.lastSeen) / 1000))
+            : 0;
+        const targetX = peer.x + peer.vx * ageSec;
+        const targetY = peer.y + peer.vy * ageSec;
+        const targetA = getTargetAngleForGravity(peer.gravX, peer.gravY);
+
         let vis = remoteVisualsRef.current.get(uid);
         if (!vis) {
           vis = {
-            x: peer.x,
-            y: peer.y,
-            angle: getTargetAngleForGravity(peer.gravX, peer.gravY),
+            x: targetX,
+            y: targetY,
+            angle: targetA,
           };
           remoteVisualsRef.current.set(uid, vis);
         } else {
-          vis.x += (peer.x - vis.x) * Math.min(1, dt * 14);
-          vis.y += (peer.y - vis.y) * Math.min(1, dt * 14);
-          const targetA = getTargetAngleForGravity(peer.gravX, peer.gravY);
-          vis.angle += (targetA - vis.angle) * Math.min(1, dt * 14);
+          const dx = targetX - vis.x;
+          const dy = targetY - vis.y;
+          if (dx * dx + dy * dy > 240 * 240) {
+            vis.x = targetX;
+            vis.y = targetY;
+            vis.angle = targetA;
+          } else {
+            const blend = Math.min(1, dt * 20);
+            vis.x += dx * blend;
+            vis.y += dy * blend;
+            vis.angle += (targetA - vis.angle) * blend;
+          }
         }
 
         const activeEmote = peer.emote && peer.emoteUntil && peer.emoteUntil > nowMs ? peer.emote : null;
@@ -1438,10 +1589,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const handlePointerUp = () => {
     const ps = pointerStateRef.current;
+    const wasEditing = ps.painting || ps.erasing;
     ps.painting = false;
     ps.erasing = false;
     ps.panning = false;
     ps.lastPaintedKey = null;
+    if (wasEditing && localDirtyRef.current && canEditRef.current) {
+      void persistTilesNow();
+    }
   };
 
   const cycleShaderMode = () => {
@@ -1645,6 +1800,33 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                     ? 'Save'
                     : 'Saved'}
                 </span>
+              </button>
+            )}
+
+            {isOwner && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={levelMeta.allowCollab}
+                disabled={togglingCollab}
+                onClick={() => void handleQuickToggleAllowCollab()}
+                title={
+                  levelMeta.allowCollab
+                    ? 'Other players can edit this level. Click to lock editing to creator only.'
+                    : 'Only you can edit this level. Click to let other players edit.'
+                }
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-60 cursor-pointer ${
+                  levelMeta.allowCollab
+                    ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-300 hover:bg-emerald-900/70'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                {levelMeta.allowCollab ? (
+                  <Unlock className="w-3.5 h-3.5" />
+                ) : (
+                  <Lock className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                <span>Others Can Edit: {levelMeta.allowCollab ? 'ON' : 'OFF'}</span>
               </button>
             )}
           </div>
@@ -2013,9 +2195,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                     onChange={(e) => setEditCollab(e.target.checked)}
                     className="accent-emerald-400 w-4 h-4"
                   />
-                  <span className="text-xs font-semibold text-white">
-                    Allow Collaborative Building
-                  </span>
+                  <div>
+                    <div className="text-xs font-semibold text-white">
+                      Allow Others to Edit This Level
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      When off, only you can edit blocks; everyone else can only play
+                    </div>
+                  </div>
                 </label>
 
                 <label className="flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">

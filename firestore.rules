@@ -97,15 +97,26 @@ service cloud.firestore {
 
     function isValidPresence(data, userId) {
       return data.keys().hasAll(['uid', 'username', 'avatarColor', 'mode', 'x', 'y', 'gravX', 'gravY', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'username', 'avatarColor', 'mode', 'x', 'y', 'gravX', 'gravY', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'username', 'avatarColor', 'mode',
+          'x', 'y', 'vx', 'vy', 'gravX', 'gravY',
+          'facing', 'animState', 'cursorTileX', 'cursorTileY',
+          'updatedAt'
+        ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.username is string && data.username.size() >= 1 && data.username.size() <= 24
         && isValidColor(data.avatarColor)
         && data.mode is string && data.mode in ['build', 'play']
         && data.x is number && data.x >= -400 && data.x <= 4000
         && data.y is number && data.y >= -400 && data.y <= 2400
+        && (!('vx' in data) || (data.vx is number && data.vx >= -1600 && data.vx <= 1600))
+        && (!('vy' in data) || (data.vy is number && data.vy >= -1600 && data.vy <= 1600))
         && data.gravX is int && data.gravX in [-1, 0, 1]
         && data.gravY is int && data.gravY in [-1, 0, 1]
+        && (!('facing' in data) || (data.facing is int && data.facing in [-1, 1]))
+        && (!('animState' in data) || (data.animState is string && data.animState in ['idle', 'run', 'jump', 'fall']))
+        && (!('cursorTileX' in data) || data.cursorTileX == null || (data.cursorTileX is int && data.cursorTileX >= 0 && data.cursorTileX < 64))
+        && (!('cursorTileY' in data) || data.cursorTileY == null || (data.cursorTileY is int && data.cursorTileY >= 0 && data.cursorTileY < 32))
         && data.updatedAt is timestamp;
     }
 
@@ -273,7 +284,12 @@ service cloud.firestore {
           && isValidId(userId)
           && isOwner(userId)
           && isValidPresence(incoming(), userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarColor', 'mode', 'x', 'y', 'gravX', 'gravY', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'username', 'avatarColor', 'mode',
+            'x', 'y', 'vx', 'vy', 'gravX', 'gravY',
+            'facing', 'animState', 'cursorTileX', 'cursorTileY',
+            'updatedAt'
+          ])
           && incoming().uid == existing().uid
           && incoming().updatedAt == request.time
           && canAccessParentLevel();

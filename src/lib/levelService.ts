@@ -342,6 +342,21 @@ export async function updateLevelSettings(
   }
 }
 
+export async function setLevelAllowCollab(
+  levelId: string,
+  allowCollab: boolean
+): Promise<void> {
+  const path = `levels/${levelId}`;
+  try {
+    await updateDoc(doc(db, 'levels', levelId), {
+      allowCollab: Boolean(allowCollab),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function submitFastestClear(
   levelId: string,
   clearTimeMs: number,
@@ -431,22 +446,70 @@ export function subscribeToLevelDocument(
 /**
  * Fallback real-time presence used ONLY when WebSocket server is unavailable (e.g. static Vercel deploy).
  */
+export interface FallbackPresenceState {
+  mode: PlayMode;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  gravX: number;
+  gravY: number;
+  facing: number;
+  animState: 'idle' | 'run' | 'jump' | 'fall';
+  cursorTileX: number | null;
+  cursorTileY: number | null;
+}
+
+const VALID_ANIM_STATES = new Set<FallbackPresenceState['animState']>([
+  'idle',
+  'run',
+  'jump',
+  'fall',
+]);
+
+function clampNum(val: number, min: number, max: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(min, Math.min(max, val));
+}
+
 export async function upsertFallbackPresence(
   levelId: string,
   profile: PlayerProfile,
-  state: { mode: PlayMode; x: number; y: number; gravX: number; gravY: number }
+  state: FallbackPresenceState
 ): Promise<void> {
-  const path = `levels/${levelId}/presence/${profile.uid}`;
+  const gravX = state.gravX === -1 || state.gravX === 1 ? state.gravX : 0;
+  const gravY = gravX === 0 ? (state.gravY === -1 ? -1 : 1) : 0;
+  const cursorTileX =
+    typeof state.cursorTileX === 'number' &&
+    Number.isFinite(state.cursorTileX) &&
+    state.cursorTileX >= 0 &&
+    state.cursorTileX < LEVEL_WIDTH
+      ? Math.floor(state.cursorTileX)
+      : null;
+  const cursorTileY =
+    typeof state.cursorTileY === 'number' &&
+    Number.isFinite(state.cursorTileY) &&
+    state.cursorTileY >= 0 &&
+    state.cursorTileY < LEVEL_HEIGHT
+      ? Math.floor(state.cursorTileY)
+      : null;
+
   try {
     await setDoc(doc(db, 'levels', levelId, 'presence', profile.uid), {
       uid: profile.uid,
       username: sanitizeUsername(profile.username),
       avatarColor: sanitizeColor(profile.avatarColor),
-      mode: state.mode,
-      x: Math.round(state.x),
-      y: Math.round(state.y),
-      gravX: state.gravX === -1 || state.gravX === 1 ? state.gravX : 0,
-      gravY: state.gravX === 0 ? (state.gravY === -1 ? -1 : 1) : 0,
+      mode: state.mode === 'play' ? 'play' : 'build',
+      x: Math.round(clampNum(state.x, -400, 4000)),
+      y: Math.round(clampNum(state.y, -400, 2400)),
+      vx: Math.round(clampNum(state.vx, -1600, 1600)),
+      vy: Math.round(clampNum(state.vy, -1600, 1600)),
+      gravX,
+      gravY,
+      facing: state.facing === -1 ? -1 : 1,
+      animState: VALID_ANIM_STATES.has(state.animState) ? state.animState : 'idle',
+      cursorTileX,
+      cursorTileY,
       updatedAt: serverTimestamp(),
     });
   } catch {
@@ -469,11 +532,15 @@ export function subscribeToFallbackPresence(
 ): () => void {
   const colPath = `levels/${levelId}/presence`;
   const q = query(collection(db, 'levels', levelId, 'presence'), limit(24));
+  const peerSigCache = new Map<string, { sig: string; receivedAt: number }>();
+
   return onSnapshot(
     q,
     (snap) => {
       const now = Date.now();
       const peers: RemotePlayer[] = [];
+      const activeIds = new Set<string>();
+
       for (const d of snap.docs) {
         if (d.id === selfUid) continue;
         const data = d.data();
@@ -482,26 +549,61 @@ export function subscribeToFallbackPresence(
             ? data.updatedAt.toMillis()
             : now;
         if (now - tsMs > 25000) continue;
+
+        activeIds.add(d.id);
+        const x = typeof data.x === 'number' ? data.x : 160;
+        const y = typeof data.y === 'number' ? data.y : 640;
+        const vx = typeof data.vx === 'number' ? data.vx : 0;
+        const vy = typeof data.vy === 'number' ? data.vy : 0;
+        const gravX = data.gravX === -1 || data.gravX === 1 ? data.gravX : 0;
+        const gravY = gravX === 0 ? (data.gravY === -1 ? -1 : 1) : 0;
+        const facing = data.facing === -1 ? -1 : 1;
+        const animState = VALID_ANIM_STATES.has(data.animState)
+          ? (data.animState as RemotePlayer['animState'])
+          : 'idle';
+        const cursorTileX =
+          typeof data.cursorTileX === 'number' && data.cursorTileX >= 0 && data.cursorTileX < LEVEL_WIDTH
+            ? Math.floor(data.cursorTileX)
+            : null;
+        const cursorTileY =
+          typeof data.cursorTileY === 'number' && data.cursorTileY >= 0 && data.cursorTileY < LEVEL_HEIGHT
+            ? Math.floor(data.cursorTileY)
+            : null;
+
+        const sig = `${x}|${y}|${vx}|${vy}|${gravX}|${gravY}|${facing}|${animState}|${cursorTileX}|${cursorTileY}|${tsMs}`;
+        const prev = peerSigCache.get(d.id);
+        let receivedAt = now;
+        if (prev && prev.sig === sig) {
+          receivedAt = prev.receivedAt;
+        } else {
+          peerSigCache.set(d.id, { sig, receivedAt: now });
+        }
+
         peers.push({
           uid: d.id,
           username: typeof data.username === 'string' ? data.username : 'Player',
           avatarColor: sanitizeColor(typeof data.avatarColor === 'string' ? data.avatarColor : undefined),
           mode: data.mode === 'play' ? 'play' : 'build',
-          x: typeof data.x === 'number' ? data.x : 160,
-          y: typeof data.y === 'number' ? data.y : 640,
-          vx: 0,
-          vy: 0,
-          gravX: data.gravX === -1 || data.gravX === 1 ? data.gravX : 0,
-          gravY: data.gravY === -1 ? -1 : 1,
-          facing: 1,
-          grounded: true,
-          animState: 'idle',
-          cursorTileX: null,
-          cursorTileY: null,
+          x,
+          y,
+          vx,
+          vy,
+          gravX,
+          gravY,
+          facing,
+          grounded: animState === 'idle' || animState === 'run',
+          animState,
+          cursorTileX,
+          cursorTileY,
           selectedTile: 'g',
-          lastSeen: tsMs,
+          lastSeen: receivedAt,
         });
       }
+
+      for (const cachedId of peerSigCache.keys()) {
+        if (!activeIds.has(cachedId)) peerSigCache.delete(cachedId);
+      }
+
       onPlayers(peers);
     },
     (error) => {

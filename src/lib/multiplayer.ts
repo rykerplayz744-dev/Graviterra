@@ -46,7 +46,10 @@ export class MultiplayerSession {
   private players = new Map<string, RemotePlayer>();
   private fallbackUnsub: (() => void) | null = null;
   private lastFallbackWrite = 0;
+  private fallbackWriteInFlight = false;
+  private lastFallbackSnapshot: LocalPlayerSnapshot | null = null;
   private lastWsStateSend = 0;
+  private lastWsSnapshot: LocalPlayerSnapshot | null = null;
 
   constructor(
     private roomId: string,
@@ -75,7 +78,7 @@ export class MultiplayerSession {
         if (ws.readyState !== WebSocket.OPEN) {
           ws.close();
         }
-      }, 2800);
+      }, 1200);
 
       ws.onopen = () => {
         window.clearTimeout(openTimeout);
@@ -107,7 +110,7 @@ export class MultiplayerSession {
           const list = Array.isArray(msg.players) ? (msg.players as RemotePlayer[]) : [];
           for (const p of list) {
             if (p && p.uid && p.uid !== this.profile.uid) {
-              this.players.set(p.uid, p);
+              this.players.set(p.uid, { ...p, lastSeen: Date.now() });
             }
           }
           this.callbacks.onPlayersChange(new Map(this.players));
@@ -187,13 +190,16 @@ export class MultiplayerSession {
         window.clearTimeout(openTimeout);
         if (this.closed) return;
         this.wsAttempts += 1;
-        if (this.wsAttempts >= 2) {
+        // Immediately enable Cloud Sync on first failed WS handshake (e.g. Vercel static hosting)
+        if (this.wsAttempts >= 1) {
           this.startFallbackPresence();
         }
-        const delay = Math.min(8000, 1200 * this.wsAttempts);
-        this.reconnectTimer = window.setTimeout(() => {
-          this.connectWebSocket();
-        }, delay);
+        if (this.wsAttempts <= 4) {
+          const delay = Math.min(12000, 2500 * this.wsAttempts);
+          this.reconnectTimer = window.setTimeout(() => {
+            this.connectWebSocket();
+          }, delay);
+        }
       };
 
       ws.onerror = () => {
@@ -227,11 +233,31 @@ export class MultiplayerSession {
     }
   }
 
+  private hasSnapshotChanged(prev: LocalPlayerSnapshot | null, next: LocalPlayerSnapshot, posEps: number): boolean {
+    if (!prev) return true;
+    return (
+      prev.mode !== next.mode ||
+      prev.gravX !== next.gravX ||
+      prev.gravY !== next.gravY ||
+      prev.facing !== next.facing ||
+      prev.animState !== next.animState ||
+      prev.cursorTileX !== next.cursorTileX ||
+      prev.cursorTileY !== next.cursorTileY ||
+      Math.abs(prev.x - next.x) >= posEps ||
+      Math.abs(prev.y - next.y) >= posEps ||
+      Math.abs(prev.vx - next.vx) >= 12 ||
+      Math.abs(prev.vy - next.vy) >= 12
+    );
+  }
+
   public sendPlayerState(snapshot: LocalPlayerSnapshot) {
     const now = performance.now();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      if (now - this.lastWsStateSend < 42) return; // ~24Hz smooth broadcast
+      const changed = this.hasSnapshotChanged(this.lastWsSnapshot, snapshot, 0.5);
+      const minInterval = changed ? 16 : 1000; // ~60Hz while moving, 1Hz heartbeat when idle
+      if (now - this.lastWsStateSend < minInterval) return;
       this.lastWsStateSend = now;
+      this.lastWsSnapshot = { ...snapshot };
       this.ws.send(
         JSON.stringify({
           type: 'player:state',
@@ -241,15 +267,44 @@ export class MultiplayerSession {
       return;
     }
 
-    // Firestore serverless fallback: strictly throttled >= 2s for quota efficiency
-    if (this.transport === 'firestore' && now - this.lastFallbackWrite >= 2000) {
+    // Firestore serverless Cloud Sync: ~5.5Hz (180ms) while active with in-flight guard, 10s idle keepalive
+    if (this.transport === 'firestore') {
+      if (this.fallbackWriteInFlight) return;
+
+      const prev = this.lastFallbackSnapshot;
+      const urgentChange =
+        !prev ||
+        prev.mode !== snapshot.mode ||
+        prev.gravX !== snapshot.gravX ||
+        prev.gravY !== snapshot.gravY;
+      const activeChange = this.hasSnapshotChanged(prev, snapshot, 2);
+      const elapsed = now - this.lastFallbackWrite;
+
+      const shouldSend =
+        urgentChange ||
+        (activeChange && elapsed >= 180) ||
+        elapsed >= 10000;
+
+      if (!shouldSend) return;
+
       this.lastFallbackWrite = now;
+      this.lastFallbackSnapshot = { ...snapshot };
+      this.fallbackWriteInFlight = true;
+
       void upsertFallbackPresence(this.roomId, this.profile, {
         mode: snapshot.mode,
         x: snapshot.x,
         y: snapshot.y,
+        vx: snapshot.vx,
+        vy: snapshot.vy,
         gravX: snapshot.gravX,
         gravY: snapshot.gravY,
+        facing: snapshot.facing,
+        animState: snapshot.animState,
+        cursorTileX: snapshot.cursorTileX,
+        cursorTileY: snapshot.cursorTileY,
+      }).finally(() => {
+        this.fallbackWriteInFlight = false;
       });
     }
   }

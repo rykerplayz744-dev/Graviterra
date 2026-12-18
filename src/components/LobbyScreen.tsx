@@ -15,6 +15,7 @@ import {
   fetchMyLevels,
   fetchPublicLevels,
   getLevelById,
+  setLevelAllowCollab,
   updatePlayerProfile,
 } from '../lib/levelService';
 import { PerfMode } from '../lib/preferences';
@@ -25,6 +26,7 @@ import {
   Coins,
   Cpu,
   Loader2,
+  Lock,
   LogOut,
   MonitorOff,
   Play,
@@ -32,6 +34,7 @@ import {
   RefreshCw,
   Trash2,
   Trophy,
+  Unlock,
   User,
   Users,
   X,
@@ -88,6 +91,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
 
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [togglingCollabId, setTogglingCollabId] = useState<string | null>(null);
 
   const loadLevels = useCallback(async () => {
     setLoading(true);
@@ -203,6 +207,23 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       setError(err instanceof Error ? err.message : 'Failed to delete level.');
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleToggleCollab = async (e: React.MouseEvent, lvl: LevelRecord) => {
+    e.stopPropagation();
+    const nextAllow = !lvl.allowCollab;
+    setTogglingCollabId(lvl.id);
+    try {
+      await setLevelAllowCollab(lvl.id, nextAllow);
+      const patch = (list: LevelRecord[]) =>
+        list.map((item) => (item.id === lvl.id ? { ...item, allowCollab: nextAllow } : item));
+      setMyLevels(patch);
+      setPublicLevels(patch);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update editing permission.');
+    } finally {
+      setTogglingCollabId(null);
     }
   };
 
@@ -435,7 +456,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                           <span aria-hidden="true">·</span>
                           <span>{tileCount} blocks</span>
                           <span aria-hidden="true">·</span>
-                          <span>{lvl.allowCollab ? 'Collab open' : 'Play only'}</span>
+                          <span>{lvl.allowCollab ? 'Others can edit' : 'Creator edit only'}</span>
                           {lvl.requireAllCoins && (
                             <>
                               <span aria-hidden="true">·</span>
@@ -469,39 +490,71 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 pt-2 border-t border-slate-800/80">
-                        <button
-                          type="button"
-                          onClick={() => onOpenLevel(lvl, true)}
-                          className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-                        >
-                          <Play className="w-3.5 h-3.5 fill-current" />
-                          <span>Play</span>
-                        </button>
-                        {canEdit && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenLevel(lvl, false)}
-                            className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-                          >
-                            <span>{isOwner ? 'Edit' : 'Co-Build'}</span>
-                          </button>
-                        )}
+                      <div className="flex flex-col gap-2 pt-2 border-t border-slate-800/80">
                         {isOwner && (
                           <button
                             type="button"
-                            onClick={(e) => void handleDelete(e, lvl.id)}
-                            disabled={deletingId === lvl.id}
-                            title="Delete level"
-                            className="p-2 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-colors cursor-pointer"
+                            role="switch"
+                            aria-checked={lvl.allowCollab}
+                            disabled={togglingCollabId === lvl.id}
+                            onClick={(e) => void handleToggleCollab(e, lvl)}
+                            className={`w-full flex items-center justify-between px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer ${
+                              lvl.allowCollab
+                                ? 'bg-emerald-950/60 border-emerald-400/40 text-emerald-300 hover:bg-emerald-950'
+                                : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                            }`}
                           >
-                            {deletingId === lvl.id ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <Trash2 className="w-4 h-4" />
-                            )}
+                            <span className="flex items-center gap-1.5">
+                              {lvl.allowCollab ? (
+                                <Unlock className="w-3.5 h-3.5" />
+                              ) : (
+                                <Lock className="w-3.5 h-3.5 text-amber-400" />
+                              )}
+                              <span>Others Can Edit</span>
+                            </span>
+                            <span className="font-mono-num">
+                              {togglingCollabId === lvl.id
+                                ? '...'
+                                : lvl.allowCollab
+                                ? 'ON'
+                                : 'OFF'}
+                            </span>
                           </button>
                         )}
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onOpenLevel(lvl, true)}
+                            className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <span>Play</span>
+                          </button>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenLevel(lvl, false)}
+                              className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                            >
+                              <span>{isOwner ? 'Edit' : 'Co-Build'}</span>
+                            </button>
+                          )}
+                          {isOwner && (
+                            <button
+                              type="button"
+                              onClick={(e) => void handleDelete(e, lvl.id)}
+                              disabled={deletingId === lvl.id}
+                              title="Delete level"
+                              className="p-2 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-colors cursor-pointer"
+                            >
+                              {deletingId === lvl.id ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-4 h-4" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </article>
@@ -609,8 +662,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                       className="accent-emerald-400 w-4 h-4"
                     />
                     <div>
-                      <div className="text-xs font-semibold text-white">Collaborative Build</div>
-                      <div className="text-[11px] text-slate-400">Others can place blocks</div>
+                      <div className="text-xs font-semibold text-white">Allow Others to Edit</div>
+                      <div className="text-[11px] text-slate-400">
+                        When off, only you can edit blocks
+                      </div>
                     </div>
                   </label>
                 </div>

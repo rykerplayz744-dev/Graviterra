@@ -191,10 +191,29 @@
         "y": {
           "type": "number"
         },
+        "vx": {
+          "type": "number"
+        },
+        "vy": {
+          "type": "number"
+        },
         "gravX": {
           "type": "integer"
         },
         "gravY": {
+          "type": "integer"
+        },
+        "facing": {
+          "type": "integer"
+        },
+        "animState": {
+          "type": "string",
+          "enum": ["idle", "run", "jump", "fall"]
+        },
+        "cursorTileX": {
+          "type": "integer"
+        },
+        "cursorTileY": {
           "type": "integer"
         },
         "updatedAt": {
