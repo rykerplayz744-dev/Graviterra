@@ -141,6 +141,9 @@ class SoundSynth {
       bg_d: 196,
       bg_i: 294,
       bg_l: 277,
+      fg_g: 415,
+      fg_s: 330,
+      fg_i: 622,
     };
     const f = pitchMap[code] || 440;
     this.tone(f * 0.9, f * 1.08, 0.065, 'triangle', 0.08);

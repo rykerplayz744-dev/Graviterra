@@ -2,6 +2,7 @@ import type { User } from '@supabase/supabase-js';
 import {
   AVATAR_COLORS,
   BgTileCode,
+  FgTileCode,
   LEVEL_HEIGHT,
   LEVEL_WIDTH,
   LevelRecord,
@@ -12,8 +13,10 @@ import {
   PlayerProfile,
   TileCode,
   VALID_BG_TILE_CODES,
+  VALID_FG_TILE_CODES,
   VALID_TILE_CODES,
-  isTerrainTile,
+  blocksBackgroundTile,
+  isSolidTile,
   parseTileKey,
 } from '../types/game';
 import { formatSupabaseError, supabase } from './supabase';
@@ -82,7 +85,7 @@ export function sanitizeTilesMap(
 export function sanitizeBgTilesMap(
   bgTiles: Record<string, BgTileCode> | undefined,
   maxWidth = MAX_LEVEL_WIDTH,
-  fgTiles?: Record<string, TileCode>
+  mainTiles?: Record<string, TileCode>
 ): Record<string, BgTileCode> {
   const clean: Record<string, BgTileCode> = {};
   if (!bgTiles || typeof bgTiles !== 'object') return clean;
@@ -91,11 +94,72 @@ export function sanitizeBgTilesMap(
     if (count >= MAX_TILES_PER_LEVEL) break;
     if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
     if (!VALID_BG_TILE_CODES.has(val)) continue;
-    if (fgTiles && isTerrainTile(fgTiles[key])) continue;
+    // Bridges ('p'), gravity fields, and interactive tiles are allowed on top of background blocks;
+    // only solid full-cell terrain blocks ('g', 's', 'i') block background tiles on the same cell.
+    if (mainTiles && blocksBackgroundTile(mainTiles[key])) continue;
     clean[key] = val;
     count++;
   }
   return clean;
+}
+
+export function sanitizeFgTilesMap(
+  fgTiles: Record<string, FgTileCode> | undefined,
+  maxWidth = MAX_LEVEL_WIDTH,
+  mainTiles?: Record<string, TileCode>
+): Record<string, FgTileCode> {
+  const clean: Record<string, FgTileCode> = {};
+  if (!fgTiles || typeof fgTiles !== 'object') return clean;
+  let count = 0;
+  for (const [key, val] of Object.entries(fgTiles)) {
+    if (count >= MAX_TILES_PER_LEVEL) break;
+    if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
+    if (!VALID_FG_TILE_CODES.has(val)) continue;
+    // Secret foreground covers can sit over empty space, background walls, bridges, coins, etc.,
+    // but not on top of solid full-cell terrain blocks ('g', 's', 'i').
+    if (mainTiles && isSolidTile(mainTiles[key])) continue;
+    clean[key] = val;
+    count++;
+  }
+  return clean;
+}
+
+const FG_STORAGE_PREFIX = 'fg:';
+
+function encodeBgAndFgForDb(
+  bgTiles: Record<string, BgTileCode>,
+  fgTiles: Record<string, FgTileCode> = {}
+): Record<string, string> {
+  const combined: Record<string, string> = {};
+  for (const [k, v] of Object.entries(bgTiles)) {
+    combined[k] = v;
+  }
+  for (const [k, v] of Object.entries(fgTiles)) {
+    combined[`${FG_STORAGE_PREFIX}${k}`] = v;
+  }
+  return combined;
+}
+
+function decodeBgAndFgFromDb(
+  rawCombined: Record<string, string> | null | undefined,
+  maxWidth: number,
+  cleanMainTiles: Record<string, TileCode>
+): { bgTiles: Record<string, BgTileCode>; fgTiles: Record<string, FgTileCode> } {
+  const rawBg: Record<string, BgTileCode> = {};
+  const rawFg: Record<string, FgTileCode> = {};
+  if (rawCombined && typeof rawCombined === 'object') {
+    for (const [k, v] of Object.entries(rawCombined)) {
+      if (k.startsWith(FG_STORAGE_PREFIX)) {
+        rawFg[k.slice(FG_STORAGE_PREFIX.length)] = v as FgTileCode;
+      } else {
+        rawBg[k] = v as BgTileCode;
+      }
+    }
+  }
+  return {
+    bgTiles: sanitizeBgTilesMap(rawBg, maxWidth, cleanMainTiles),
+    fgTiles: sanitizeFgTilesMap(rawFg, maxWidth, cleanMainTiles),
+  };
 }
 
 export function generateLevelId(): string {
@@ -240,12 +304,13 @@ export function saveLocalLevelDraft(
   levelId: string,
   tiles: Record<string, TileCode>,
   bgTiles: Record<string, BgTileCode>,
-  width: number
+  width: number,
+  fgTiles: Record<string, FgTileCode> = {}
 ): void {
   try {
     window.localStorage.setItem(
       `${LOCAL_DRAFT_PREFIX}${levelId}`,
-      JSON.stringify({ tiles, bgTiles, width, savedAt: Date.now() })
+      JSON.stringify({ tiles, bgTiles, fgTiles, width, savedAt: Date.now() })
     );
   } catch {
     // Ignore storage errors
@@ -274,7 +339,7 @@ interface SupabaseLevelRow {
   allow_double_jump?: boolean;
   time_limit_sec: number | null;
   tiles: Record<string, TileCode> | null;
-  bg_tiles: Record<string, BgTileCode> | null;
+  bg_tiles: Record<string, string> | null;
   play_count: number;
   best_time_ms: number | null;
   best_time_player_id: string | null;
@@ -286,7 +351,11 @@ interface SupabaseLevelRow {
 function rowToLevel(row: SupabaseLevelRow): LevelRecord {
   const width = sanitizeLevelWidth(row.width);
   const cleanTiles = sanitizeTilesMap(row.tiles ?? {}, width);
-  const cleanBgTiles = sanitizeBgTilesMap(row.bg_tiles ?? {}, width, cleanTiles);
+  const { bgTiles: cleanBgTiles, fgTiles: cleanFgTiles } = decodeBgAndFgFromDb(
+    row.bg_tiles,
+    width,
+    cleanTiles
+  );
   return {
     id: row.id,
     title: typeof row.title === 'string' ? row.title : 'Untitled Course',
@@ -302,6 +371,7 @@ function rowToLevel(row: SupabaseLevelRow): LevelRecord {
     timeLimitSec: sanitizeTimeLimitSec(row.time_limit_sec),
     tiles: cleanTiles,
     bgTiles: cleanBgTiles,
+    fgTiles: cleanFgTiles,
     playCount: typeof row.play_count === 'number' ? row.play_count : 0,
     bestTimeMs:
       typeof row.best_time_ms === 'number' && Number.isFinite(row.best_time_ms)
@@ -447,6 +517,7 @@ export async function createNewLevel(params: {
   timeLimitSec?: number | null;
   tiles: Record<string, TileCode>;
   bgTiles?: Record<string, BgTileCode>;
+  fgTiles?: Record<string, FgTileCode>;
 }): Promise<LevelRecord> {
   const id = generateLevelId();
   const cleanTitle = sanitizeTitle(params.title);
@@ -454,6 +525,7 @@ export async function createNewLevel(params: {
   const cleanWidth = sanitizeLevelWidth(params.width);
   const cleanTiles = sanitizeTilesMap(params.tiles, cleanWidth);
   const cleanBgTiles = sanitizeBgTilesMap(params.bgTiles, cleanWidth, cleanTiles);
+  const cleanFgTiles = sanitizeFgTilesMap(params.fgTiles, cleanWidth, cleanTiles);
   const requireAllCoins = Boolean(params.requireAllCoins);
   const allowDoubleJump = Boolean(params.allowDoubleJump);
   const timeLimitSec = sanitizeTimeLimitSec(params.timeLimitSec);
@@ -472,7 +544,7 @@ export async function createNewLevel(params: {
     allow_double_jump: allowDoubleJump,
     time_limit_sec: timeLimitSec,
     tiles: cleanTiles,
-    bg_tiles: cleanBgTiles,
+    bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles),
     play_count: 0,
   };
 
@@ -532,6 +604,7 @@ export async function importLevelsToSupabase(
       const cleanWidth = sanitizeLevelWidth(raw.width);
       const cleanTiles = sanitizeTilesMap(raw.tiles, cleanWidth);
       const cleanBgTiles = sanitizeBgTilesMap(raw.bgTiles, cleanWidth, cleanTiles);
+      const cleanFgTiles = sanitizeFgTilesMap(raw.fgTiles, cleanWidth, cleanTiles);
       const bestMs =
         typeof raw.bestTimeMs === 'number' && Number.isFinite(raw.bestTimeMs)
           ? Math.max(100, Math.min(36000000, Math.round(raw.bestTimeMs)))
@@ -567,7 +640,7 @@ export async function importLevelsToSupabase(
         allow_double_jump: Boolean(raw.allowDoubleJump),
         time_limit_sec: sanitizeTimeLimitSec(raw.timeLimitSec),
         tiles: cleanTiles,
-        bg_tiles: cleanBgTiles,
+        bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles),
         play_count: typeof raw.playCount === 'number' && raw.playCount >= 0 ? Math.round(raw.playCount) : 0,
         best_time_ms: bestMs,
         best_time_player_id: null,
@@ -611,17 +684,19 @@ export async function saveLevelTiles(
   levelId: string,
   tiles: Record<string, TileCode>,
   bgTiles: Record<string, BgTileCode> = {},
-  maxWidth = MAX_LEVEL_WIDTH
+  maxWidth = MAX_LEVEL_WIDTH,
+  fgTiles: Record<string, FgTileCode> = {}
 ): Promise<void> {
   const cleanWidth = sanitizeLevelWidth(maxWidth);
   const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
   const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
+  const cleanFgTiles = sanitizeFgTilesMap(fgTiles, cleanWidth, cleanTiles);
 
   const { error } = await supabase
     .from('levels')
     .update({
       tiles: cleanTiles,
-      bg_tiles: cleanBgTiles,
+      bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles),
       best_time_ms: null,
       best_time_player_id: null,
       best_time_player_name: null,
@@ -654,6 +729,7 @@ export async function updateLevelSettings(
     timeLimitSec: number | null;
     tiles?: Record<string, TileCode>;
     bgTiles?: Record<string, BgTileCode>;
+    fgTiles?: Record<string, FgTileCode>;
   }
 ): Promise<void> {
   const cleanWidth = sanitizeLevelWidth(updates.width);
@@ -673,13 +749,15 @@ export async function updateLevelSettings(
     updated_at: new Date().toISOString(),
   };
 
-  let cleanedFg: Record<string, TileCode> | undefined;
+  let cleanedMain: Record<string, TileCode> | undefined;
   if (updates.tiles) {
-    cleanedFg = sanitizeTilesMap(updates.tiles, cleanWidth);
-    payload.tiles = cleanedFg;
+    cleanedMain = sanitizeTilesMap(updates.tiles, cleanWidth);
+    payload.tiles = cleanedMain;
   }
-  if (updates.bgTiles) {
-    payload.bg_tiles = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedFg);
+  if (updates.bgTiles || updates.fgTiles) {
+    const cleanBg = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedMain);
+    const cleanFg = sanitizeFgTilesMap(updates.fgTiles, cleanWidth, cleanedMain);
+    payload.bg_tiles = encodeBgAndFgForDb(cleanBg, cleanFg);
   }
 
   let { error } = await supabase.from('levels').update(payload).eq('id', levelId);
@@ -704,18 +782,24 @@ export async function updateLevelWidth(
   levelId: string,
   width: number,
   tiles: Record<string, TileCode>,
-  bgTiles: Record<string, BgTileCode> = {}
-): Promise<{ tiles: Record<string, TileCode>; bgTiles: Record<string, BgTileCode> }> {
+  bgTiles: Record<string, BgTileCode> = {},
+  fgTiles: Record<string, FgTileCode> = {}
+): Promise<{
+  tiles: Record<string, TileCode>;
+  bgTiles: Record<string, BgTileCode>;
+  fgTiles: Record<string, FgTileCode>;
+}> {
   const cleanWidth = sanitizeLevelWidth(width);
   const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
   const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
+  const cleanFgTiles = sanitizeFgTilesMap(fgTiles, cleanWidth, cleanTiles);
 
   const { error } = await supabase
     .from('levels')
     .update({
       width: cleanWidth,
       tiles: cleanTiles,
-      bg_tiles: cleanBgTiles,
+      bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles),
       best_time_ms: null,
       best_time_player_id: null,
       best_time_player_name: null,
@@ -727,7 +811,7 @@ export async function updateLevelWidth(
     throw new Error(formatSupabaseError(error, 'Could not resize level length.'));
   }
 
-  return { tiles: cleanTiles, bgTiles: cleanBgTiles };
+  return { tiles: cleanTiles, bgTiles: cleanBgTiles, fgTiles: cleanFgTiles };
 }
 
 export async function setLevelAllowCollab(
@@ -788,6 +872,9 @@ export function subscribeToLevelDocument(
   onLevel: (level: LevelRecord) => void,
   onError?: (err: unknown) => void
 ): () => void {
+  let disposed = false;
+  let fetchSeq = 0;
+
   const channel = supabase
     .channel(`level_meta_${levelId}_${Math.random().toString(36).slice(2, 7)}`)
     .on(
@@ -798,10 +885,22 @@ export function subscribeToLevelDocument(
         table: 'levels',
         filter: `id=eq.${levelId}`,
       },
-      (payload) => {
-        if (payload.new && typeof payload.new === 'object') {
-          onLevel(rowToLevel(payload.new as SupabaseLevelRow));
-        }
+      () => {
+        // PostgreSQL logical replication omits unchanged TOASTed jsonb columns
+        // (tiles / bg_tiles) on metadata-only UPDATEs, so always fetch the
+        // complete authoritative row instead of trusting partial payload.new.
+        const seq = ++fetchSeq;
+        void getLevelById(levelId)
+          .then((fresh) => {
+            if (!disposed && seq === fetchSeq && fresh) {
+              onLevel(fresh);
+            }
+          })
+          .catch((err) => {
+            if (!disposed && onError) {
+              onError(err);
+            }
+          });
       }
     )
     .subscribe((status, err) => {
@@ -811,6 +910,7 @@ export function subscribeToLevelDocument(
     });
 
   return () => {
+    disposed = true;
     void supabase.removeChannel(channel);
   };
 }

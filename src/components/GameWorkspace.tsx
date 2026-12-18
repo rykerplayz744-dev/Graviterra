@@ -4,6 +4,8 @@ import {
   BG_TILE_CATALOG,
   BgTileCode,
   EditorTool,
+  FG_TILE_CATALOG,
+  FgTileCode,
   LEVEL_HEIGHT,
   LevelRecord,
   LevelTheme,
@@ -17,16 +19,20 @@ import {
   TILE_CATALOG,
   TILE_SIZE,
   TileCode,
+  TileLayer,
   TilePatch,
+  blocksBackgroundTile,
   formatClearTime,
   isBgTileCode,
-  isTerrainTile,
+  isFgTileCode,
+  isSolidTile,
   parseTileKey,
   tileKey,
 } from '../types/game';
 import {
   THEME_PALETTES,
   drawBgTile,
+  drawFgTile,
   drawParallaxBackdrop,
   drawTile,
 } from '../engine/autotile';
@@ -48,6 +54,7 @@ import {
   clearLocalLevelDraft,
   isLocalOnlyLevelId,
   sanitizeBgTilesMap,
+  sanitizeFgTilesMap,
   sanitizeLevelWidth,
   sanitizeTilesMap,
   sanitizeTimeLimitSec,
@@ -126,6 +133,51 @@ const THEME_OPTIONS: Array<{ id: LevelTheme; label: string }> = [
 const LEVEL_LENGTH_PRESETS = [32, 64, 128, 192, 256];
 const CAMERA_ZOOM = 1.5;
 
+/**
+ * Flood-fills the connected cluster of secret foreground blocks currently overlapping the player
+ * so walking into any secret area smoothly reveals the whole hidden alcove.
+ */
+function computeRevealedFgKeys(
+  player: LocalPlayer,
+  fgTiles: Record<string, FgTileCode>
+): Set<string> {
+  const revealed = new Set<string>();
+  const minTx = Math.floor((player.x - player.halfW) / TILE_SIZE);
+  const maxTx = Math.floor((player.x + player.halfW) / TILE_SIZE);
+  const minTy = Math.floor((player.y - player.halfH) / TILE_SIZE);
+  const maxTy = Math.floor((player.y + player.halfH) / TILE_SIZE);
+
+  const queue: Array<[number, number]> = [];
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const k = tileKey(tx, ty);
+      if (fgTiles[k] && !revealed.has(k)) {
+        revealed.add(k);
+        queue.push([tx, ty]);
+      }
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const [cx, cy] = queue[head++];
+    const neighbors: Array<[number, number]> = [
+      [cx + 1, cy],
+      [cx - 1, cy],
+      [cx, cy + 1],
+      [cx, cy - 1],
+    ];
+    for (const [nx, ny] of neighbors) {
+      const nk = tileKey(nx, ny);
+      if (fgTiles[nk] && !revealed.has(nk)) {
+        revealed.add(nk);
+        queue.push([nx, ny]);
+      }
+    }
+  }
+  return revealed;
+}
+
 export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   initialLevel,
   profile,
@@ -143,7 +195,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     startInPlayMode || !canEdit ? 'play' : 'build'
   );
   const [selectedTool, setSelectedTool] = useState<EditorTool>('g');
-  const [paletteTab, setPaletteTab] = useState<'terrain' | 'gravity' | 'interactive' | 'background'>('terrain');
+  const [paletteTab, setPaletteTab] = useState<
+    'terrain' | 'gravity' | 'interactive' | 'background' | 'foreground'
+  >('terrain');
   const [shaderMode, setShaderMode] = useState<ShaderMode>('subtle');
   const [muted, setMuted] = useState<boolean>(soundFX.isMuted());
   const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving'>('saved');
@@ -204,6 +258,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const tilesRef = useRef<Record<string, TileCode>>({ ...initialLevel.tiles });
   const bgTilesRef = useRef<Record<string, BgTileCode>>({ ...(initialLevel.bgTiles ?? {}) });
+  const fgTilesRef = useRef<Record<string, FgTileCode>>({ ...(initialLevel.fgTiles ?? {}) });
+  const fgAlphaMapRef = useRef<Map<string, number>>(new Map());
   const totalCoinsRef = useRef<number>(
     Object.values(initialLevel.tiles).filter((c) => c === 'c').length
   );
@@ -227,7 +283,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const particlesRef = useRef<Particle[]>([]);
   const springTimersRef = useRef<Map<string, number>>(new Map());
   const tilePopTimersRef = useRef<Map<string, number>>(new Map());
-  const undoStackRef = useRef<Array<{ x: number; y: number; layer: 'fg' | 'bg'; prev: AnyTileCode | null }>>([]);
+  const undoStackRef = useRef<Array<{ x: number; y: number; layer: TileLayer; prev: AnyTileCode | null }>>([]);
 
   const cameraRef = useRef({
     x: Math.max(0, findSpawnPoint(initialLevel.tiles).x - 240),
@@ -349,10 +405,17 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const versionAtStart = tileVersionRef.current;
     const tilesSnapshot = { ...tilesRef.current };
     const bgTilesSnapshot = { ...bgTilesRef.current };
+    const fgTilesSnapshot = { ...fgTilesRef.current };
 
     // Local-only offline levels or quota-halted sessions save straight to browser localStorage
     if (isLocalOnlyLevelId(initialLevel.id) || quotaHaltedRef.current) {
-      saveLocalLevelDraft(initialLevel.id, tilesSnapshot, bgTilesSnapshot, levelWidthRef.current);
+      saveLocalLevelDraft(
+        initialLevel.id,
+        tilesSnapshot,
+        bgTilesSnapshot,
+        levelWidthRef.current,
+        fgTilesSnapshot
+      );
       if (isLocalOnlyLevelId(initialLevel.id)) {
         setLevelMeta((prev) => {
           const updated: LevelRecord = {
@@ -360,6 +423,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             width: levelWidthRef.current,
             tiles: tilesSnapshot,
             bgTiles: bgTilesSnapshot,
+            fgTiles: fgTilesSnapshot,
             bestTimeMs: null,
             bestTimePlayerId: null,
             bestTimePlayerName: null,
@@ -377,7 +441,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     saveInFlightRef.current = true;
     setSaveStatus('saving');
     try {
-      await saveLevelTiles(initialLevel.id, tilesSnapshot, bgTilesSnapshot, levelWidthRef.current);
+      await saveLevelTiles(
+        initialLevel.id,
+        tilesSnapshot,
+        bgTilesSnapshot,
+        levelWidthRef.current,
+        fgTilesSnapshot
+      );
       clearLocalLevelDraft(initialLevel.id);
       lastSavedVersionRef.current = versionAtStart;
       const hasNewerEdits = tileVersionRef.current !== versionAtStart;
@@ -398,7 +468,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             }
       );
     } catch (err) {
-      saveLocalLevelDraft(initialLevel.id, tilesSnapshot, bgTilesSnapshot, levelWidthRef.current);
+      saveLocalLevelDraft(
+        initialLevel.id,
+        tilesSnapshot,
+        bgTilesSnapshot,
+        levelWidthRef.current,
+        fgTilesSnapshot
+      );
       setSaveStatus('dirty');
       showNotice(formatSupabaseError(err, 'Could not save changes to server.'));
     } finally {
@@ -442,26 +518,113 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       ty: number,
       nextCode: AnyTileCode | null,
       broadcast: boolean,
-      layerOverride?: 'fg' | 'bg'
+      layerOverride?: TileLayer
     ) => {
       if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= LEVEL_HEIGHT) return;
       const key = tileKey(tx, ty);
 
-      // Determine target layer ('fg' or 'bg')
-      let targetLayer: 'fg' | 'bg';
+      // Determine target layer ('cover' secret foreground, 'fg' main layer, or 'bg' background wall)
+      let targetLayer: TileLayer;
       if (nextCode === null) {
         if (layerOverride) {
           targetLayer = layerOverride;
+        } else if (fgTilesRef.current[key]) {
+          // Erase topmost layer first: secret foreground -> main tile -> background wall
+          targetLayer = 'cover';
         } else if (tilesRef.current[key]) {
-          // Erase foreground layer first so interactive/gravity tiles on top of background erase cleanly
           targetLayer = 'fg';
         } else if (bgTilesRef.current[key]) {
           targetLayer = 'bg';
         } else {
           return;
         }
+      } else if (isFgTileCode(nextCode)) {
+        targetLayer = 'cover';
+      } else if (isBgTileCode(nextCode)) {
+        targetLayer = 'bg';
       } else {
-        targetLayer = isBgTileCode(nextCode) ? 'bg' : 'fg';
+        targetLayer = 'fg';
+      }
+
+      if (targetLayer === 'cover') {
+        const currentCover = fgTilesRef.current[key] ?? null;
+        const nextCover = nextCode as FgTileCode | null;
+        if (currentCover === nextCover) return;
+
+        // Secret foreground blocks can hide empty corridors, bridges, coins, gravity fields, and background walls,
+        // but cannot share a cell with solid full-block terrain.
+        if (nextCover !== null && isSolidTile(tilesRef.current[key])) {
+          if (broadcast && performance.now() - lastBlockedNoticeRef.current > 1600) {
+            lastBlockedNoticeRef.current = performance.now();
+            showNotice('Erase the solid block first to place a secret foreground block here.');
+          }
+          return;
+        }
+
+        if (
+          nextCover !== null &&
+          currentCover === null &&
+          Object.keys(fgTilesRef.current).length >= MAX_TILES_PER_LEVEL
+        ) {
+          if (broadcast) showNotice(`Foreground block limit reached (${MAX_TILES_PER_LEVEL}).`);
+          return;
+        }
+
+        if (broadcast) {
+          undoStackRef.current.push({ x: tx, y: ty, layer: 'cover', prev: currentCover });
+          if (undoStackRef.current.length > 100) undoStackRef.current.shift();
+        }
+
+        if (nextCover === null) {
+          delete fgTilesRef.current[key];
+          fgAlphaMapRef.current.delete(key);
+          tileVersionRef.current += 1;
+          if (broadcast) soundFX.playEraseTile();
+          if (!noGpu) {
+            spawnParticles(
+              particlesRef.current,
+              tx * TILE_SIZE + 16,
+              ty * TILE_SIZE + 16,
+              6,
+              '#a78bfa',
+              80,
+              2.5
+            );
+          }
+        } else {
+          fgTilesRef.current[key] = nextCover;
+          tileVersionRef.current += 1;
+          if (!noGpu) tilePopTimersRef.current.set(`fg:${key}`, 1.0);
+          if (broadcast) soundFX.playPlaceTile(nextCover);
+          if (!noGpu) {
+            spawnParticles(
+              particlesRef.current,
+              tx * TILE_SIZE + 16,
+              ty * TILE_SIZE + 16,
+              6,
+              '#c4b5fd',
+              70,
+              2.5
+            );
+          }
+        }
+
+        setLevelMeta((prev) =>
+          prev.bestTimeMs == null
+            ? prev
+            : {
+                ...prev,
+                bestTimeMs: null,
+                bestTimePlayerId: null,
+                bestTimePlayerName: null,
+              }
+        );
+
+        if (broadcast) {
+          mpSessionRef.current?.sendTilePatch(tx, ty, nextCover, 'cover');
+          scheduleAutoSave();
+        }
+        return;
       }
 
       if (targetLayer === 'bg') {
@@ -469,11 +632,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const nextBg = nextCode as BgTileCode | null;
         if (currentBg === nextBg) return;
 
-        // Rule: Background blocks cannot share a cell with normal terrain blocks
-        if (nextBg !== null && isTerrainTile(tilesRef.current[key])) {
+        // Rule: Background blocks cannot share a cell with solid terrain blocks (Timber Bridges ARE allowed over background)
+        if (nextBg !== null && blocksBackgroundTile(tilesRef.current[key])) {
           if (broadcast && performance.now() - lastBlockedNoticeRef.current > 1600) {
             lastBlockedNoticeRef.current = performance.now();
-            showNotice('Erase the terrain block first to place a background block here.');
+            showNotice('Erase the solid block first to place a background block here.');
           }
           return;
         }
@@ -543,17 +706,26 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         return;
       }
 
-      // === Foreground layer ('fg') ===
+      // === Main tile layer ('fg') ===
       const current = tilesRef.current[key] ?? null;
       const nextFg = nextCode as TileCode | null;
       if (current === nextFg) return;
 
-      // Rule: Normal terrain blocks cannot be placed on top of background blocks
-      // (Interactive & Gravity Field blocks CAN be placed on top of background blocks)
-      if (nextFg !== null && isTerrainTile(nextFg) && bgTilesRef.current[key]) {
+      // Rule: Solid full-cell blocks cannot be placed on top of background blocks
+      // (Timber Bridges, Interactive & Gravity Field blocks CAN be placed on top of background blocks)
+      if (nextFg !== null && blocksBackgroundTile(nextFg) && bgTilesRef.current[key]) {
         if (broadcast && performance.now() - lastBlockedNoticeRef.current > 1600) {
           lastBlockedNoticeRef.current = performance.now();
-          showNotice('Normal blocks cannot be placed on top of background blocks.');
+          showNotice('Solid blocks cannot be placed on top of background blocks (bridges can!).');
+        }
+        return;
+      }
+
+      // Solid full-cell blocks cannot overlap secret foreground cover blocks
+      if (nextFg !== null && isSolidTile(nextFg) && fgTilesRef.current[key]) {
+        if (broadcast && performance.now() - lastBlockedNoticeRef.current > 1600) {
+          lastBlockedNoticeRef.current = performance.now();
+          showNotice('Erase the secret foreground block first to place a solid block here.');
         }
         return;
       }
@@ -650,7 +822,17 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const last = undoStackRef.current.pop();
     if (!last) return;
     const key = tileKey(last.x, last.y);
-    if (last.layer === 'bg') {
+    if (last.layer === 'cover') {
+      if (last.prev === null) {
+        delete fgTilesRef.current[key];
+        fgAlphaMapRef.current.delete(key);
+        soundFX.playEraseTile();
+      } else if (isFgTileCode(last.prev)) {
+        fgTilesRef.current[key] = last.prev;
+        if (!noGpu) tilePopTimersRef.current.set(`fg:${key}`, 1.0);
+        soundFX.playPlaceTile(last.prev);
+      }
+    } else if (last.layer === 'bg') {
       if (last.prev === null) {
         delete bgTilesRef.current[key];
         soundFX.playEraseTile();
@@ -663,7 +845,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       if (last.prev === null) {
         delete tilesRef.current[key];
         soundFX.playEraseTile();
-      } else if (!isBgTileCode(last.prev)) {
+      } else if (!isBgTileCode(last.prev) && !isFgTileCode(last.prev)) {
         tilesRef.current[key] = last.prev;
         if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
         soundFX.playPlaceTile(last.prev);
@@ -800,6 +982,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       : null;
     const nextWidth = sanitizeLevelWidth(editWidth);
     const shrinking = nextWidth < sanitizeLevelWidth(levelMeta.width);
+    const includeCurrentTiles = shrinking || localDirtyRef.current;
     setSavingSettings(true);
     try {
       if (!isLocalOnlyLevelId(levelMeta.id) && !quotaHaltedRef.current) {
@@ -812,15 +995,28 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           requireAllCoins: editRequireAllCoins,
           allowDoubleJump: editAllowDoubleJump,
           timeLimitSec: nextTimeLimit,
-          ...(shrinking ? { tiles: tilesRef.current, bgTiles: bgTilesRef.current } : {}),
+          ...(includeCurrentTiles
+            ? {
+                tiles: tilesRef.current,
+                bgTiles: bgTilesRef.current,
+                fgTiles: fgTilesRef.current,
+              }
+            : {}),
         });
       }
       levelWidthRef.current = nextWidth;
       if (shrinking) {
         tilesRef.current = sanitizeTilesMap(tilesRef.current, nextWidth);
         bgTilesRef.current = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, tilesRef.current);
+        fgTilesRef.current = sanitizeFgTilesMap(fgTilesRef.current, nextWidth, tilesRef.current);
         tileVersionRef.current += 1;
         recountCoins();
+      }
+      if (includeCurrentTiles) {
+        lastSavedVersionRef.current = tileVersionRef.current;
+        localDirtyRef.current = false;
+        setSaveStatus('saved');
+        clearLocalLevelDraft(levelMeta.id);
       }
       setLevelMeta((prev) => {
         const nextMeta: LevelRecord = {
@@ -833,8 +1029,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           requireAllCoins: editRequireAllCoins,
           allowDoubleJump: editAllowDoubleJump,
           timeLimitSec: nextTimeLimit,
-          ...(shrinking
-            ? { tiles: { ...tilesRef.current }, bgTiles: { ...bgTilesRef.current } }
+          ...(includeCurrentTiles
+            ? {
+                tiles: { ...tilesRef.current },
+                bgTiles: { ...bgTilesRef.current },
+                fgTiles: { ...fgTilesRef.current },
+              }
             : {}),
           bestTimeMs: null,
           bestTimePlayerId: null,
@@ -863,21 +1063,26 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     try {
       let cleanedTiles: Record<string, TileCode>;
       let cleanedBgTiles: Record<string, BgTileCode>;
+      let cleanedFgTiles: Record<string, FgTileCode>;
       if (isLocalOnlyLevelId(levelMeta.id)) {
         cleanedTiles = sanitizeTilesMap(tilesRef.current, nextWidth);
         cleanedBgTiles = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, cleanedTiles);
+        cleanedFgTiles = sanitizeFgTilesMap(fgTilesRef.current, nextWidth, cleanedTiles);
       } else {
         const res = await updateLevelWidth(
           levelMeta.id,
           nextWidth,
           tilesRef.current,
-          bgTilesRef.current
+          bgTilesRef.current,
+          fgTilesRef.current
         );
         cleanedTiles = res.tiles;
         cleanedBgTiles = res.bgTiles;
+        cleanedFgTiles = res.fgTiles;
       }
       tilesRef.current = cleanedTiles;
       bgTilesRef.current = cleanedBgTiles;
+      fgTilesRef.current = cleanedFgTiles;
       tileVersionRef.current += 1;
       lastSavedVersionRef.current = tileVersionRef.current;
       levelWidthRef.current = nextWidth;
@@ -890,6 +1095,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           width: nextWidth,
           tiles: cleanedTiles,
           bgTiles: cleanedBgTiles,
+          fgTiles: cleanedFgTiles,
           bestTimeMs: null,
           bestTimePlayerId: null,
           bestTimePlayerName: null,
@@ -939,10 +1145,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       initialLevel.id,
       (updated) => {
         setLevelMeta(updated);
-        // Apply remote tile snapshot when we don't have unsaved local strokes pending
-        if (!localDirtyRef.current) {
+        // Apply remote tile snapshot only when we don't have unsaved local strokes or an in-flight save
+        if (!localDirtyRef.current && !saveInFlightRef.current) {
           tilesRef.current = { ...updated.tiles };
           bgTilesRef.current = { ...(updated.bgTiles ?? {}) };
+          fgTilesRef.current = { ...(updated.fgTiles ?? {}) };
           tileVersionRef.current += 1;
           lastSavedVersionRef.current = tileVersionRef.current;
           recountCoins();
@@ -993,20 +1200,23 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             initialLevel.id,
             tilesRef.current,
             bgTilesRef.current,
-            levelWidthRef.current
+            levelWidthRef.current,
+            fgTilesRef.current
           );
         } else {
           void saveLevelTiles(
             initialLevel.id,
             tilesRef.current,
             bgTilesRef.current,
-            levelWidthRef.current
+            levelWidthRef.current,
+            fgTilesRef.current
           ).catch(() => {
             saveLocalLevelDraft(
               initialLevel.id,
               tilesRef.current,
               bgTilesRef.current,
-              levelWidthRef.current
+              levelWidthRef.current,
+              fgTilesRef.current
             );
           });
         }
@@ -1283,16 +1493,28 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           totalCoinsRef.current > 0 &&
           player.coinsCount < totalCoinsRef.current;
 
-        // Rebuild tile DOM layer ONLY when tiles, mode, collected coins, goal lock, or checkpoint change
+        const revealedFgKeys =
+          modeRef.current === 'play'
+            ? computeRevealedFgKeys(player, fgTilesRef.current)
+            : undefined;
+        const revealedSig =
+          revealedFgKeys && revealedFgKeys.size > 0
+            ? Array.from(revealedFgKeys).sort().join(',')
+            : '';
+
+        // Rebuild tile DOM layer ONLY when tiles, mode, collected coins, goal lock, checkpoint, or secret reveal change
         const tileSig = `${tileVersionRef.current}|${modeRef.current}|${
           modeRef.current === 'play' ? player.collectedCoins.size : -1
         }|${modeRef.current === 'play' ? player.activeCheckpointKey ?? '' : ''}|${
           goalLocked ? '1' : '0'
-        }`;
+        }|${revealedSig}`;
         if (tileSig !== lastTileSig) {
           lastTileSig = tileSig;
           renderNoGpuTilesToDom(tilesEl, tilesRef.current, {
             bgTiles: bgTilesRef.current,
+            fgTiles: fgTilesRef.current,
+            revealedFgKeys,
+            isBuildMode: modeRef.current === 'build',
             collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
             activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
             goalLocked,
@@ -1421,11 +1643,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           const isErase = tool === 'erase';
           const isBlocked =
             !isErase &&
-            ((isBgTileCode(tool) && isTerrainTile(tilesRef.current[hoverKey])) ||
-              (!isBgTileCode(tool) && isTerrainTile(tool) && Boolean(bgTilesRef.current[hoverKey])));
+            ((isBgTileCode(tool) && blocksBackgroundTile(tilesRef.current[hoverKey])) ||
+              (isFgTileCode(tool) && isSolidTile(tilesRef.current[hoverKey])) ||
+              (!isBgTileCode(tool) &&
+                !isFgTileCode(tool) &&
+                ((blocksBackgroundTile(tool) && Boolean(bgTilesRef.current[hoverKey])) ||
+                  (isSolidTile(tool) && Boolean(fgTilesRef.current[hoverKey])))));
           if (isErase || isBlocked) {
             hoverEl.style.border = '2px solid #fb7185';
             hoverEl.style.backgroundColor = 'rgba(244, 63, 94, 0.32)';
+          } else if (isFgTileCode(tool)) {
+            hoverEl.style.border = '2px solid #a78bfa';
+            hoverEl.style.backgroundColor = 'rgba(167, 139, 250, 0.24)';
           } else if (isBgTileCode(tool)) {
             hoverEl.style.border = '2px solid #38bdf8';
             hoverEl.style.backgroundColor = 'rgba(56, 189, 248, 0.22)';
@@ -1672,7 +1901,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       const minVisY = Math.max(0, Math.floor(cam.y / TILE_SIZE) - 1);
       const maxVisY = Math.min(LEVEL_HEIGHT - 1, Math.ceil((cam.y + viewH) / TILE_SIZE) + 1);
 
-      // Pass 1: Draw visible Background Wall blocks behind editor grid, foreground tiles, and players
+      // Pass 1: Draw visible Terraria-style Background Wall blocks (under-bleed behind solid & foreground blocks)
+      const bgRenderOpts = {
+        lowSpec,
+        solidTiles: tilesRef.current,
+        fgTiles: fgTilesRef.current,
+      };
       for (let ty = minVisY; ty <= maxVisY; ty++) {
         for (let tx = minVisX; tx <= maxVisX; tx++) {
           const key = tileKey(tx, ty);
@@ -1688,10 +1922,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             ctx.translate(cx, cy);
             ctx.scale(scale, scale);
             ctx.translate(-cx, -cy);
-            drawBgTile(ctx, bgTilesRef.current, tx, ty, bgCode, { lowSpec });
+            drawBgTile(ctx, bgTilesRef.current, tx, ty, bgCode, bgRenderOpts);
             ctx.restore();
           } else {
-            drawBgTile(ctx, bgTilesRef.current, tx, ty, bgCode, { lowSpec });
+            drawBgTile(ctx, bgTilesRef.current, tx, ty, bgCode, bgRenderOpts);
           }
         }
       }
@@ -1723,12 +1957,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         ctx.strokeRect(0, 0, worldW, worldH);
       }
 
-      // Pass 2: Draw visible foreground tiles with seamless 8-neighbor auto-tiling
+      // Pass 2: Draw visible main tiles with seamless 8-neighbor auto-tiling (connected with foreground blocks)
       const tileRenderOpts = {
         collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
         activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
         springTimers: springTimersRef.current,
         lowSpec,
+        fgTiles: fgTilesRef.current,
         goalLocked:
           modeRef.current === 'play' &&
           requireAllCoinsRef.current &&
@@ -1837,52 +2072,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
 
-      // Draw local hover preview in Build Mode
-      if (modeRef.current === 'build' && canEditRef.current && hoverTileRef.current) {
-        const hx = hoverTileRef.current.x;
-        const hy = hoverTileRef.current.y;
-        const px = hx * TILE_SIZE;
-        const py = hy * TILE_SIZE;
-        const tool = selectedToolRef.current;
-        const hoverKey = tileKey(hx, hy);
-        const isBlocked =
-          tool !== 'erase' &&
-          ((isBgTileCode(tool) && isTerrainTile(tilesRef.current[hoverKey])) ||
-            (!isBgTileCode(tool) && isTerrainTile(tool) && Boolean(bgTilesRef.current[hoverKey])));
-
-        ctx.save();
-        if (tool === 'erase') {
-          ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
-          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-          ctx.strokeStyle = '#fb7185';
-        } else if (isBlocked) {
-          ctx.fillStyle = 'rgba(244, 63, 94, 0.3)';
-          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-          ctx.strokeStyle = '#fb7185';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(px + 6, py + 6);
-          ctx.lineTo(px + TILE_SIZE - 6, py + TILE_SIZE - 6);
-          ctx.moveTo(px + TILE_SIZE - 6, py + 6);
-          ctx.lineTo(px + 6, py + TILE_SIZE - 6);
-          ctx.stroke();
-        } else if (isBgTileCode(tool)) {
-          ctx.globalAlpha = 0.65;
-          drawBgTile(ctx, bgTilesRef.current, hx, hy, tool, { lowSpec });
-          ctx.globalAlpha = 1;
-          ctx.strokeStyle = '#38bdf8';
-        } else {
-          ctx.globalAlpha = 0.52;
-          drawTile(ctx, tilesRef.current, hx, hy, tool, elapsedTime, { lowSpec });
-          ctx.globalAlpha = 1;
-          ctx.strokeStyle = '#34d399';
-        }
-        ctx.lineWidth = 2;
-        ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
-        ctx.restore();
-      }
-
-      // Draw Local Player Character in Play Mode
+      // Draw Local Player Character in Play Mode (under secret foreground covers!)
       if (modeRef.current === 'play') {
         const myEmote =
           localEmoteRef.current && localEmoteRef.current.until > nowMs
@@ -1922,6 +2112,118 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           ctx.fill();
           ctx.restore();
         }
+      }
+
+      // Pass 4: Draw Secret Foreground Cover blocks ON TOP of players, items, bridges, and background walls
+      const revealedFgKeys =
+        modeRef.current === 'play'
+          ? computeRevealedFgKeys(player, fgTilesRef.current)
+          : null;
+      const fgBlend = Math.min(1, dt * 10);
+
+      for (let ty = minVisY; ty <= maxVisY; ty++) {
+        for (let tx = minVisX; tx <= maxVisX; tx++) {
+          const key = tileKey(tx, ty);
+          const fgCode = fgTilesRef.current[key];
+          if (!fgCode) continue;
+
+          if (modeRef.current === 'play') {
+            const targetAlpha = revealedFgKeys?.has(key) ? 0.16 : 1.0;
+            let alpha = targetAlpha;
+            if (!lowSpec) {
+              const prevAlpha = fgAlphaMapRef.current.get(key) ?? 1.0;
+              alpha = prevAlpha + (targetAlpha - prevAlpha) * fgBlend;
+              if (Math.abs(alpha - targetAlpha) < 0.01) alpha = targetAlpha;
+              fgAlphaMapRef.current.set(key, alpha);
+            }
+            drawFgTile(ctx, tilesRef.current, fgTilesRef.current, tx, ty, fgCode, elapsedTime, {
+              alpha,
+              lowSpec,
+            });
+          } else {
+            const pop = lowSpec ? 0 : tilePopTimersRef.current.get(`fg:${key}`);
+            if (pop && pop > 0) {
+              const scale = 1 + Math.sin(pop * Math.PI) * 0.14;
+              const cx = tx * TILE_SIZE + TILE_SIZE * 0.5;
+              const cy = ty * TILE_SIZE + TILE_SIZE * 0.5;
+              ctx.save();
+              ctx.translate(cx, cy);
+              ctx.scale(scale, scale);
+              ctx.translate(-cx, -cy);
+              drawFgTile(ctx, tilesRef.current, fgTilesRef.current, tx, ty, fgCode, elapsedTime, {
+                alpha: 0.72,
+                lowSpec,
+                editorOverlay: true,
+              });
+              ctx.restore();
+            } else {
+              drawFgTile(ctx, tilesRef.current, fgTilesRef.current, tx, ty, fgCode, elapsedTime, {
+                alpha: 0.72,
+                lowSpec,
+                editorOverlay: true,
+              });
+            }
+          }
+        }
+      }
+
+      // Pass 5: Draw local hover preview in Build Mode on top of all layers
+      if (modeRef.current === 'build' && canEditRef.current && hoverTileRef.current) {
+        const hx = hoverTileRef.current.x;
+        const hy = hoverTileRef.current.y;
+        const px = hx * TILE_SIZE;
+        const py = hy * TILE_SIZE;
+        const tool = selectedToolRef.current;
+        const hoverKey = tileKey(hx, hy);
+        const isBlocked =
+          tool !== 'erase' &&
+          ((isBgTileCode(tool) && blocksBackgroundTile(tilesRef.current[hoverKey])) ||
+            (isFgTileCode(tool) && isSolidTile(tilesRef.current[hoverKey])) ||
+            (!isBgTileCode(tool) &&
+              !isFgTileCode(tool) &&
+              ((blocksBackgroundTile(tool) && Boolean(bgTilesRef.current[hoverKey])) ||
+                (isSolidTile(tool) && Boolean(fgTilesRef.current[hoverKey])))));
+
+        ctx.save();
+        if (tool === 'erase') {
+          ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
+          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+          ctx.strokeStyle = '#fb7185';
+        } else if (isBlocked) {
+          ctx.fillStyle = 'rgba(244, 63, 94, 0.3)';
+          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+          ctx.strokeStyle = '#fb7185';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(px + 6, py + 6);
+          ctx.lineTo(px + TILE_SIZE - 6, py + TILE_SIZE - 6);
+          ctx.moveTo(px + TILE_SIZE - 6, py + 6);
+          ctx.lineTo(px + 6, py + TILE_SIZE - 6);
+          ctx.stroke();
+        } else if (isFgTileCode(tool)) {
+          drawFgTile(ctx, tilesRef.current, fgTilesRef.current, hx, hy, tool, elapsedTime, {
+            alpha: 0.62,
+            lowSpec,
+            editorOverlay: true,
+          });
+          ctx.strokeStyle = '#a78bfa';
+        } else if (isBgTileCode(tool)) {
+          ctx.globalAlpha = 0.65;
+          drawBgTile(ctx, bgTilesRef.current, hx, hy, tool, bgRenderOpts);
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = '#38bdf8';
+        } else {
+          ctx.globalAlpha = 0.52;
+          drawTile(ctx, tilesRef.current, hx, hy, tool, elapsedTime, {
+            lowSpec,
+            fgTiles: fgTilesRef.current,
+          });
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = '#34d399';
+        }
+        ctx.lineWidth = 2;
+        ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+        ctx.restore();
       }
 
       ctx.restore();
@@ -2042,6 +2344,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const filteredPalette =
     paletteTab === 'background'
       ? BG_TILE_CATALOG
+      : paletteTab === 'foreground'
+      ? FG_TILE_CATALOG
       : TILE_CATALOG.filter((t) => t.category === paletteTab);
   const shaderLabel =
     shaderMode === 'subtle' ? 'Pixel: Subtle' : shaderMode === 'crisp' ? 'Pixel: Crisp' : 'Pixel: Off';
@@ -2089,6 +2393,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 height: `${TILE_SIZE}px`,
                 boxSizing: 'border-box',
                 pointerEvents: 'none',
+                zIndex: 6,
               }}
             />
             <div ref={noGpuPlayerContainerRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
@@ -2409,7 +2714,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             <div className="pointer-events-auto max-w-full bg-slate-950/95 border border-slate-800 rounded-2xl p-2 shadow-2xl flex flex-col gap-2">
               <div className="flex items-center justify-between gap-4 px-1">
                 <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg">
-                  {(['terrain', 'gravity', 'interactive', 'background'] as const).map((cat) => (
+                  {(['terrain', 'gravity', 'interactive', 'background', 'foreground'] as const).map((cat) => (
                     <button
                       key={cat}
                       type="button"
@@ -2420,7 +2725,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {cat === 'gravity' ? 'Gravity Fields' : cat}
+                      {cat === 'gravity'
+                        ? 'Gravity Fields'
+                        : cat === 'foreground'
+                        ? 'Foreground'
+                        : cat}
                     </button>
                   ))}
                 </div>

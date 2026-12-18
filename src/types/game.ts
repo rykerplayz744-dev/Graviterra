@@ -29,7 +29,14 @@ export type BgTileCode =
   | 'bg_d' // Recessed Cavern Soil Wall
   | 'bg_l'; // Recessed Arched Lattice Window
 
-export type AnyTileCode = TileCode | BgTileCode;
+export type FgTileCode =
+  | 'fg_g' // Secret Grass Turf (hides secret areas)
+  | 'fg_s' // Secret Carved Stone (hides secret areas)
+  | 'fg_i'; // Secret Glacial Ice (hides secret areas)
+
+export type AnyTileCode = TileCode | BgTileCode | FgTileCode;
+
+export type TileLayer = 'fg' | 'bg' | 'cover';
 
 export type EditorTool = AnyTileCode | 'erase';
 
@@ -57,6 +64,16 @@ export interface BgTileMeta {
   name: string;
   shortLabel: string;
   category: 'background';
+  accentColor: string;
+  description: string;
+}
+
+export interface FgTileMeta {
+  code: FgTileCode;
+  baseCode: 'g' | 's' | 'i';
+  name: string;
+  shortLabel: string;
+  category: 'foreground';
   accentColor: string;
   description: string;
 }
@@ -264,8 +281,39 @@ export const BG_TILE_CATALOG: BgTileMeta[] = [
   },
 ];
 
+export const FG_TILE_CATALOG: FgTileMeta[] = [
+  {
+    code: 'fg_g',
+    baseCode: 'g',
+    name: 'Secret Grass',
+    shortLabel: 'Secret Grass',
+    category: 'foreground',
+    accentColor: '#34d399',
+    description: 'Walk-through foreground turf that hides secret areas until entered',
+  },
+  {
+    code: 'fg_s',
+    baseCode: 's',
+    name: 'Secret Stone',
+    shortLabel: 'Secret Stone',
+    category: 'foreground',
+    accentColor: '#94a3b8',
+    description: 'Walk-through foreground stone wall that hides secret areas until entered',
+  },
+  {
+    code: 'fg_i',
+    baseCode: 'i',
+    name: 'Secret Ice',
+    shortLabel: 'Secret Ice',
+    category: 'foreground',
+    accentColor: '#38bdf8',
+    description: 'Walk-through foreground glacial ice that hides secret areas until entered',
+  },
+];
+
 export const VALID_TILE_CODES = new Set<string>(TILE_CATALOG.map((t) => t.code));
 export const VALID_BG_TILE_CODES = new Set<string>(BG_TILE_CATALOG.map((t) => t.code));
+export const VALID_FG_TILE_CODES = new Set<string>(FG_TILE_CATALOG.map((t) => t.code));
 
 export const TILE_META_BY_CODE: Record<TileCode, TileMeta> = TILE_CATALOG.reduce(
   (acc, item) => {
@@ -283,8 +331,31 @@ export const BG_TILE_META_BY_CODE: Record<BgTileCode, BgTileMeta> = BG_TILE_CATA
   {} as Record<BgTileCode, BgTileMeta>
 );
 
+export const FG_TILE_META_BY_CODE: Record<FgTileCode, FgTileMeta> = FG_TILE_CATALOG.reduce(
+  (acc, item) => {
+    acc[item.code] = item;
+    return acc;
+  },
+  {} as Record<FgTileCode, FgTileMeta>
+);
+
 export function isBgTileCode(code: string | null | undefined): code is BgTileCode {
   return typeof code === 'string' && VALID_BG_TILE_CODES.has(code);
+}
+
+export function isFgTileCode(code: string | null | undefined): code is FgTileCode {
+  return typeof code === 'string' && VALID_FG_TILE_CODES.has(code);
+}
+
+export function fgToBaseTileCode(code: FgTileCode): 'g' | 's' | 'i' {
+  return FG_TILE_META_BY_CODE[code].baseCode;
+}
+
+export function baseToFgTileCode(code: TileCode | null | undefined): FgTileCode | null {
+  if (code === 'g') return 'fg_g';
+  if (code === 's') return 'fg_s';
+  if (code === 'i') return 'fg_i';
+  return null;
 }
 
 export function isTerrainTile(code: TileCode | null | undefined): boolean {
@@ -292,10 +363,18 @@ export function isTerrainTile(code: TileCode | null | undefined): boolean {
   return TILE_META_BY_CODE[code]?.category === 'terrain';
 }
 
+/**
+ * Full-cell solid terrain blocks ('g', 's', 'i') cannot share a cell with background walls.
+ * Timber Bridges ('p'), gravity fields, and interactive items CAN sit on top of background walls.
+ */
+export function blocksBackgroundTile(code: TileCode | null | undefined): boolean {
+  if (!code) return false;
+  return TILE_META_BY_CODE[code]?.solid === true;
+}
+
 export function canOverlayBackground(code: TileCode | null | undefined): boolean {
   if (!code) return false;
-  const cat = TILE_META_BY_CODE[code]?.category;
-  return cat === 'gravity' || cat === 'interactive';
+  return !blocksBackgroundTile(code);
 }
 
 export function isSolidTile(code: TileCode | undefined): boolean {
@@ -352,6 +431,7 @@ export interface LevelRecord {
   timeLimitSec?: number | null;
   tiles: Record<string, TileCode>;
   bgTiles: Record<string, BgTileCode>;
+  fgTiles?: Record<string, FgTileCode>;
   playCount: number;
   bestTimeMs?: number | null;
   bestTimePlayerId?: string | null;
@@ -397,7 +477,7 @@ export interface TilePatch {
   x: number;
   y: number;
   code: AnyTileCode | null;
-  layer: 'fg' | 'bg';
+  layer: TileLayer;
   byUid: string;
   byName: string;
 }

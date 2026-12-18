@@ -7,8 +7,10 @@ import {
   PlayerProfile,
   PlayMode,
   RemotePlayer,
+  TileLayer,
   TilePatch,
   VALID_BG_TILE_CODES,
+  VALID_FG_TILE_CODES,
   VALID_TILE_CODES,
 } from '../types/game';
 import { isLocalOnlyLevelId, sanitizeColor, sanitizeUsername } from './levelService';
@@ -131,14 +133,14 @@ export class MultiplayerSession {
           }
           this.callbacks.onPlayersChange(new Map(this.players));
           const patches = Array.isArray(msg.patches)
-            ? (msg.patches as Array<{ x: number; y: number; code: AnyTileCode | null; layer?: 'fg' | 'bg' }>)
+            ? (msg.patches as Array<{ x: number; y: number; code: AnyTileCode | null; layer?: TileLayer }>)
             : [];
           for (const patch of patches) {
             this.callbacks.onTilePatch({
               x: patch.x,
               y: patch.y,
               code: patch.code,
-              layer: patch.layer === 'bg' ? 'bg' : 'fg',
+              layer: patch.layer === 'bg' ? 'bg' : patch.layer === 'cover' ? 'cover' : 'fg',
               byUid: 'server',
               byName: 'Room',
             });
@@ -174,7 +176,7 @@ export class MultiplayerSession {
               x: msg.x,
               y: msg.y,
               code: (msg.code as AnyTileCode | null) ?? null,
-              layer: msg.layer === 'bg' ? 'bg' : 'fg',
+              layer: msg.layer === 'bg' ? 'bg' : msg.layer === 'cover' ? 'cover' : 'fg',
               byUid: typeof msg.byUid === 'string' ? msg.byUid : '',
               byName: typeof msg.byName === 'string' ? msg.byName : 'Collaborator',
             });
@@ -341,10 +343,13 @@ export class MultiplayerSession {
       const y = typeof p.y === 'number' && Number.isInteger(p.y) ? p.y : -1;
       if (x < 0 || x >= MAX_LEVEL_WIDTH || y < 0 || y >= LEVEL_HEIGHT) return;
 
-      const layer: 'fg' | 'bg' = p.layer === 'bg' ? 'bg' : 'fg';
+      const layer: TileLayer =
+        p.layer === 'bg' ? 'bg' : p.layer === 'cover' ? 'cover' : 'fg';
       let code: AnyTileCode | null = null;
       if (p.code !== null && p.code !== undefined) {
         if (layer === 'bg' && VALID_BG_TILE_CODES.has(p.code as never)) {
+          code = p.code as AnyTileCode;
+        } else if (layer === 'cover' && VALID_FG_TILE_CODES.has(p.code as never)) {
           code = p.code as AnyTileCode;
         } else if (layer === 'fg' && VALID_TILE_CODES.has(p.code as never)) {
           code = p.code as AnyTileCode;
@@ -491,7 +496,7 @@ export class MultiplayerSession {
     }
   }
 
-  public sendTilePatch(x: number, y: number, code: AnyTileCode | null, layer: 'fg' | 'bg' = 'fg') {
+  public sendTilePatch(x: number, y: number, code: AnyTileCode | null, layer: TileLayer = 'fg') {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
         JSON.stringify({

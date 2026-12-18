@@ -15,6 +15,10 @@ const ALLOWED_BG_TILE_CODES = new Set([
   'bg_s', 'bg_w', 'bg_b', 'bg_i', 'bg_d', 'bg_l',
 ]);
 
+const ALLOWED_FG_TILE_CODES = new Set([
+  'fg_g', 'fg_s', 'fg_i',
+]);
+
 interface PeerSession {
   socket: WebSocket;
   levelRoomId: string;
@@ -39,7 +43,7 @@ interface PeerSession {
 interface LevelRoom {
   id: string;
   sessions: Map<string, PeerSession>;
-  patchHistory: Map<string, { x: number; y: number; code: string | null; layer: 'fg' | 'bg'; at: number }>;
+  patchHistory: Map<string, { x: number; y: number; code: string | null; layer: 'fg' | 'bg' | 'cover'; at: number }>;
 }
 
 const activeRooms = new Map<string, LevelRoom>();
@@ -200,7 +204,7 @@ async function boot() {
           .map(toPublicPeer);
 
         const now = Date.now();
-        const recentPatches: Array<{ x: number; y: number; code: string | null; layer: 'fg' | 'bg' }> = [];
+        const recentPatches: Array<{ x: number; y: number; code: string | null; layer: 'fg' | 'bg' | 'cover' }> = [];
         for (const [key, item] of room.patchHistory) {
           if (now - item.at < 8000) {
             recentPatches.push({ x: item.x, y: item.y, code: item.code, layer: item.layer });
@@ -277,7 +281,8 @@ async function boot() {
         const x = data.x;
         const y = data.y;
         const code = data.code;
-        const layer: 'fg' | 'bg' = data.layer === 'bg' ? 'bg' : 'fg';
+        const layer: 'fg' | 'bg' | 'cover' =
+          data.layer === 'bg' ? 'bg' : data.layer === 'cover' ? 'cover' : 'fg';
         if (
           typeof x !== 'number' ||
           typeof y !== 'number' ||
@@ -290,7 +295,12 @@ async function boot() {
         ) {
           return;
         }
-        const allowedSet = layer === 'bg' ? ALLOWED_BG_TILE_CODES : ALLOWED_TILE_CODES;
+        const allowedSet =
+          layer === 'bg'
+            ? ALLOWED_BG_TILE_CODES
+            : layer === 'cover'
+            ? ALLOWED_FG_TILE_CODES
+            : ALLOWED_TILE_CODES;
         if (code !== null && (typeof code !== 'string' || !allowedSet.has(code))) {
           return;
         }

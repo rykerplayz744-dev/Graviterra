@@ -1,4 +1,15 @@
-import { BgTileCode, LevelTheme, TILE_SIZE, TileCode, parseTileKey, tileKey } from '../types/game';
+import {
+  BgTileCode,
+  FgTileCode,
+  LevelTheme,
+  TILE_SIZE,
+  TileCode,
+  baseToFgTileCode,
+  fgToBaseTileCode,
+  isSolidTile,
+  parseTileKey,
+  tileKey,
+} from '../types/game';
 
 export const NO_GPU_SKY_COLORS: Record<LevelTheme, string> = {
   meadow: '#2563eb',
@@ -9,13 +20,17 @@ export const NO_GPU_SKY_COLORS: Record<LevelTheme, string> = {
 
 /**
  * Pure CPU HTML/CSS tile renderer with ZERO <canvas>, ZERO WebGL, ZERO GPU transforms/filters.
- * Preserves seamless auto-tiling borders across connected grass, stone, ice, bridges, and gravity zones.
+ * Preserves seamless auto-tiling borders across connected grass, stone, ice, bridges, background walls,
+ * secret foreground covers, and gravity zones.
  */
 export function renderNoGpuTilesToDom(
   container: HTMLDivElement,
   tiles: Record<string, TileCode>,
   options?: {
     bgTiles?: Record<string, BgTileCode>;
+    fgTiles?: Record<string, FgTileCode>;
+    revealedFgKeys?: Set<string>;
+    isBuildMode?: boolean;
     collectedCoins?: Set<string>;
     activeCheckpointKey?: string | null;
     goalLocked?: boolean;
@@ -51,11 +66,15 @@ export function renderNoGpuTilesToDom(
       style.pointerEvents = 'none';
       style.backgroundColor = cfg.fill;
 
-      const hasBg = (dx: number, dy: number) => Boolean(bgTiles[tileKey(pos.x + dx, pos.y + dy)]);
-      if (!hasBg(0, -1)) style.borderTop = `2px solid ${cfg.edge}`;
-      if (!hasBg(0, 1)) style.borderBottom = `2px solid ${cfg.edge}`;
-      if (!hasBg(-1, 0)) style.borderLeft = `2px solid ${cfg.edge}`;
-      if (!hasBg(1, 0)) style.borderRight = `2px solid ${cfg.edge}`;
+      const fgTiles = options?.fgTiles;
+      const hasConn = (dx: number, dy: number) => {
+        const k = tileKey(pos.x + dx, pos.y + dy);
+        return Boolean(bgTiles[k]) || isSolidTile(tiles[k]) || Boolean(fgTiles && fgTiles[k]);
+      };
+      if (!hasConn(0, -1)) style.borderTop = `2px solid ${cfg.edge}`;
+      if (!hasConn(0, 1)) style.borderBottom = `2px solid ${cfg.edge}`;
+      if (!hasConn(-1, 0)) style.borderLeft = `2px solid ${cfg.edge}`;
+      if (!hasConn(1, 0)) style.borderRight = `2px solid ${cfg.edge}`;
 
       if (code === 'bg_l') {
         style.color = '#334155';
@@ -86,7 +105,12 @@ export function renderNoGpuTilesToDom(
     style.boxSizing = 'border-box';
     style.pointerEvents = 'none';
 
-    const same = (dx: number, dy: number) => tiles[tileKey(pos.x + dx, pos.y + dy)] === code;
+    const fgTiles = options?.fgTiles;
+    const matchFg = baseToFgTileCode(code);
+    const same = (dx: number, dy: number) => {
+      const k = tileKey(pos.x + dx, pos.y + dy);
+      return tiles[k] === code || Boolean(matchFg && fgTiles && fgTiles[k] === matchFg);
+    };
 
     if (code === 'g') {
       style.backgroundColor = '#6b3f24';
@@ -186,6 +210,56 @@ export function renderNoGpuTilesToDom(
     }
 
     frag.appendChild(el);
+  }
+
+  // Pass 3: Secret Foreground Cover blocks (rendered on top of players & items; translucent when entered or editing)
+  const fgTiles = options?.fgTiles;
+  if (fgTiles) {
+    for (const [key, code] of Object.entries(fgTiles)) {
+      const pos = parseTileKey(key);
+      if (!pos) continue;
+      const baseCode = fgToBaseTileCode(code);
+      const revealed = Boolean(options?.revealedFgKeys?.has(key));
+
+      const el = document.createElement('div');
+      const style = el.style;
+      style.position = 'absolute';
+      style.left = `${pos.x * TILE_SIZE}px`;
+      style.top = `${pos.y * TILE_SIZE}px`;
+      style.width = `${TILE_SIZE}px`;
+      style.height = `${TILE_SIZE}px`;
+      style.boxSizing = 'border-box';
+      style.pointerEvents = 'none';
+      style.zIndex = '4';
+      style.opacity = options?.isBuildMode ? '0.68' : revealed ? '0.16' : '1';
+
+      const same = (dx: number, dy: number) => {
+        const k = tileKey(pos.x + dx, pos.y + dy);
+        return tiles[k] === baseCode || fgTiles[k] === code;
+      };
+
+      if (baseCode === 'g') {
+        style.backgroundColor = '#6b3f24';
+        if (!same(0, -1)) style.borderTop = '8px solid #2ec964';
+        if (!same(0, 1)) style.borderBottom = '4px solid #3b1e0e';
+        if (!same(-1, 0)) style.borderLeft = '3px solid #472613';
+        if (!same(1, 0)) style.borderRight = '3px solid #3f2110';
+      } else if (baseCode === 's') {
+        style.backgroundColor = '#526075';
+        if (!same(0, -1)) style.borderTop = '3px solid #94a3b8';
+        if (!same(0, 1)) style.borderBottom = '4px solid #1e293b';
+        if (!same(-1, 0)) style.borderLeft = '3px solid #7c8ca3';
+        if (!same(1, 0)) style.borderRight = '3px solid #334155';
+      } else {
+        style.backgroundColor = '#38bdf8';
+        if (!same(0, -1)) style.borderTop = '4px solid #e0f2fe';
+        if (!same(0, 1)) style.borderBottom = '4px solid #0369a1';
+        if (!same(-1, 0)) style.borderLeft = '2px solid #bae6fd';
+        if (!same(1, 0)) style.borderRight = '2px solid #0284c7';
+      }
+
+      frag.appendChild(el);
+    }
   }
 
   container.replaceChildren(frag);

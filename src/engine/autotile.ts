@@ -1,8 +1,11 @@
 import {
   BgTileCode,
+  FgTileCode,
   LevelTheme,
   TILE_SIZE,
   TileCode,
+  baseToFgTileCode,
+  fgToBaseTileCode,
   isSolidTile,
   tileKey,
 } from '../types/game';
@@ -28,9 +31,16 @@ function getNeighborMask(
   tiles: Record<string, TileCode>,
   tx: number,
   ty: number,
-  matchCode: TileCode
+  matchCode: TileCode,
+  fgTiles?: Record<string, FgTileCode>
 ): NeighborMask {
-  const same = (x: number, y: number) => tiles[tileKey(x, y)] === matchCode;
+  const matchFg = fgTiles ? baseToFgTileCode(matchCode) : null;
+  const same = (x: number, y: number) => {
+    const k = tileKey(x, y);
+    if (tiles[k] === matchCode) return true;
+    if (matchFg && fgTiles && fgTiles[k] === matchFg) return true;
+    return false;
+  };
   return {
     n: same(tx, ty - 1),
     s: same(tx, ty + 1),
@@ -43,6 +53,52 @@ function getNeighborMask(
   };
 }
 
+/**
+ * Checks whether a neighboring cell holds ANY solid terrain block or secret foreground block,
+ * used to keep shared corners flush (square) so zero sky gaps ever peek between touching blocks.
+ */
+function getAnySolidOrFgMask(
+  tiles: Record<string, TileCode>,
+  tx: number,
+  ty: number,
+  fgTiles?: Record<string, FgTileCode>
+): { n: boolean; s: boolean; e: boolean; w: boolean } {
+  const has = (x: number, y: number) => {
+    const k = tileKey(x, y);
+    return isSolidTile(tiles[k]) || Boolean(fgTiles && fgTiles[k]);
+  };
+  return {
+    n: has(tx, ty - 1),
+    s: has(tx, ty + 1),
+    e: has(tx + 1, ty),
+    w: has(tx - 1, ty),
+  };
+}
+
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rTL: number,
+  rTR: number,
+  rBR: number,
+  rBL: number
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + rTL, y);
+  ctx.lineTo(x + w - rTR, y);
+  if (rTR > 0) ctx.quadraticCurveTo(x + w, y, x + w, y + rTR);
+  ctx.lineTo(x + w, y + h - rBR);
+  if (rBR > 0) ctx.quadraticCurveTo(x + w, y + h, x + w - rBR, y + h);
+  ctx.lineTo(x + rBL, y + h);
+  if (rBL > 0) ctx.quadraticCurveTo(x, y + h, x, y + h - rBL);
+  ctx.lineTo(x, y + rTL);
+  if (rTL > 0) ctx.quadraticCurveTo(x, y, x + rTL, y);
+  ctx.closePath();
+}
+
 function traceRoundedTilePath(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -53,17 +109,7 @@ function traceRoundedTilePath(
   rBR: number,
   rBL: number
 ) {
-  ctx.beginPath();
-  ctx.moveTo(x + rTL, y);
-  ctx.lineTo(x + s - rTR, y);
-  if (rTR > 0) ctx.quadraticCurveTo(x + s, y, x + s, y + rTR);
-  ctx.lineTo(x + s, y + s - rBR);
-  if (rBR > 0) ctx.quadraticCurveTo(x + s, y + s, x + s - rBR, y + s);
-  ctx.lineTo(x + rBL, y + s);
-  if (rBL > 0) ctx.quadraticCurveTo(x, y + s, x, y + s - rBL);
-  ctx.lineTo(x, y + rTL);
-  if (rTL > 0) ctx.quadraticCurveTo(x, y, x + rTL, y);
-  ctx.closePath();
+  traceRoundedRect(ctx, x, y, s, s, rTL, rTR, rBR, rBL);
 }
 
 /**
@@ -75,19 +121,21 @@ function drawGrassTile(
   tiles: Record<string, TileCode>,
   tx: number,
   ty: number,
-  time: number
+  time: number,
+  fgTiles?: Record<string, FgTileCode>
 ) {
   const s = TILE_SIZE;
   const x = tx * s;
   const y = ty * s;
-  const m = getNeighborMask(tiles, tx, ty, 'g');
+  const m = getNeighborMask(tiles, tx, ty, 'g', fgTiles);
+  const solidAdj = getAnySolidOrFgMask(tiles, tx, ty, fgTiles);
   const seed = hash2D(tx, ty);
 
   const r = 7;
-  const rTL = !m.n && !m.w ? r : 0;
-  const rTR = !m.n && !m.e ? r : 0;
-  const rBR = !m.s && !m.e ? r : 0;
-  const rBL = !m.s && !m.w ? r : 0;
+  const rTL = !solidAdj.n && !solidAdj.w ? r : 0;
+  const rTR = !solidAdj.n && !solidAdj.e ? r : 0;
+  const rBR = !solidAdj.s && !solidAdj.e ? r : 0;
+  const rBL = !solidAdj.s && !solidAdj.w ? r : 0;
 
   ctx.save();
   traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
@@ -281,19 +329,21 @@ function drawStoneTile(
   ctx: CanvasRenderingContext2D,
   tiles: Record<string, TileCode>,
   tx: number,
-  ty: number
+  ty: number,
+  fgTiles?: Record<string, FgTileCode>
 ) {
   const s = TILE_SIZE;
   const x = tx * s;
   const y = ty * s;
-  const m = getNeighborMask(tiles, tx, ty, 's');
+  const m = getNeighborMask(tiles, tx, ty, 's', fgTiles);
+  const solidAdj = getAnySolidOrFgMask(tiles, tx, ty, fgTiles);
   const seed = hash2D(tx, ty);
 
   const r = 5;
-  const rTL = !m.n && !m.w ? r : 0;
-  const rTR = !m.n && !m.e ? r : 0;
-  const rBR = !m.s && !m.e ? r : 0;
-  const rBL = !m.s && !m.w ? r : 0;
+  const rTL = !solidAdj.n && !solidAdj.w ? r : 0;
+  const rTR = !solidAdj.n && !solidAdj.e ? r : 0;
+  const rBR = !solidAdj.s && !solidAdj.e ? r : 0;
+  const rBL = !solidAdj.s && !solidAdj.w ? r : 0;
 
   ctx.save();
   traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
@@ -434,18 +484,20 @@ function drawIceTile(
   ctx: CanvasRenderingContext2D,
   tiles: Record<string, TileCode>,
   tx: number,
-  ty: number
+  ty: number,
+  fgTiles?: Record<string, FgTileCode>
 ) {
   const s = TILE_SIZE;
   const x = tx * s;
   const y = ty * s;
-  const m = getNeighborMask(tiles, tx, ty, 'i');
+  const m = getNeighborMask(tiles, tx, ty, 'i', fgTiles);
+  const solidAdj = getAnySolidOrFgMask(tiles, tx, ty, fgTiles);
 
   const r = 6;
-  const rTL = !m.n && !m.w ? r : 0;
-  const rTR = !m.n && !m.e ? r : 0;
-  const rBR = !m.s && !m.e ? r : 0;
-  const rBL = !m.s && !m.w ? r : 0;
+  const rTL = !solidAdj.n && !solidAdj.w ? r : 0;
+  const rTR = !solidAdj.n && !solidAdj.e ? r : 0;
+  const rBR = !solidAdj.s && !solidAdj.e ? r : 0;
+  const rBL = !solidAdj.s && !solidAdj.w ? r : 0;
 
   ctx.save();
   traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
@@ -848,15 +900,17 @@ function drawLowSpecTile(
     collectedCoins?: Set<string>;
     activeCheckpointKey?: string | null;
     goalLocked?: boolean;
+    fgTiles?: Record<string, FgTileCode>;
   }
 ) {
   const s = TILE_SIZE;
   const x = tx * s;
   const y = ty * s;
   const key = tileKey(tx, ty);
+  const fgTiles = options?.fgTiles;
 
   if (code === 'g') {
-    const m = getNeighborMask(tiles, tx, ty, 'g');
+    const m = getNeighborMask(tiles, tx, ty, 'g', fgTiles);
     ctx.fillStyle = '#6b3f24';
     ctx.fillRect(x, y, s, s);
     if (!m.w) {
@@ -889,7 +943,7 @@ function drawLowSpecTile(
   }
 
   if (code === 's') {
-    const m = getNeighborMask(tiles, tx, ty, 's');
+    const m = getNeighborMask(tiles, tx, ty, 's', fgTiles);
     ctx.fillStyle = '#526075';
     ctx.fillRect(x, y, s, s);
     if (!m.n) {
@@ -922,7 +976,7 @@ function drawLowSpecTile(
   }
 
   if (code === 'i') {
-    const m = getNeighborMask(tiles, tx, ty, 'i');
+    const m = getNeighborMask(tiles, tx, ty, 'i', fgTiles);
     ctx.fillStyle = '#38bdf8';
     ctx.fillRect(x, y, s, s);
     if (!m.n) {
@@ -1048,6 +1102,7 @@ export function drawTile(
     springTimers?: Map<string, number>;
     lowSpec?: boolean;
     goalLocked?: boolean;
+    fgTiles?: Record<string, FgTileCode>;
   }
 ) {
   if (options?.lowSpec) {
@@ -1056,18 +1111,19 @@ export function drawTile(
   }
 
   const key = tileKey(tx, ty);
+  const fgTiles = options?.fgTiles;
   switch (code) {
     case 'g':
-      drawGrassTile(ctx, tiles, tx, ty, time);
+      drawGrassTile(ctx, tiles, tx, ty, time, fgTiles);
       break;
     case 's':
-      drawStoneTile(ctx, tiles, tx, ty);
+      drawStoneTile(ctx, tiles, tx, ty, fgTiles);
       break;
     case 'p':
       drawBridgeTile(ctx, tiles, tx, ty);
       break;
     case 'i':
-      drawIceTile(ctx, tiles, tx, ty);
+      drawIceTile(ctx, tiles, tx, ty, fgTiles);
       break;
     case 'gu':
     case 'gd':
@@ -1098,28 +1154,102 @@ export function drawTile(
   }
 }
 
+/**
+ * Renders a walk-through Foreground Secret block ('fg_g', 'fg_s', 'fg_i') ON TOP OF
+ * terrain, items, and players. Auto-tiles seamlessly into adjacent matching normal blocks
+ * so hidden rooms blend in completely until the player walks inside.
+ */
+export function drawFgTile(
+  ctx: CanvasRenderingContext2D,
+  tiles: Record<string, TileCode>,
+  fgTiles: Record<string, FgTileCode>,
+  tx: number,
+  ty: number,
+  code: FgTileCode,
+  time: number,
+  options?: {
+    alpha?: number;
+    lowSpec?: boolean;
+    editorOverlay?: boolean;
+  }
+) {
+  const alpha = options?.alpha ?? 1;
+  if (alpha <= 0.01) return;
+
+  const baseCode = fgToBaseTileCode(code);
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+
+  if (options?.lowSpec) {
+    drawLowSpecTile(ctx, tiles, tx, ty, baseCode, { fgTiles });
+  } else if (baseCode === 'g') {
+    drawGrassTile(ctx, tiles, tx, ty, time, fgTiles);
+  } else if (baseCode === 's') {
+    drawStoneTile(ctx, tiles, tx, ty, fgTiles);
+  } else {
+    drawIceTile(ctx, tiles, tx, ty, fgTiles);
+  }
+
+  // In Build Mode, add a subtle secret-veil hatch mark so builders can spot foreground covers easily
+  if (options?.editorOverlay) {
+    const s = TILE_SIZE;
+    const x = tx * s;
+    const y = ty * s;
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.42)';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(x + 4, y + s - 4);
+    ctx.lineTo(x + s - 4, y + 4);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+const BG_TERRARIA_BLEED = 8;
+
 function getBgNeighborMask(
   bgTiles: Record<string, BgTileCode>,
   tx: number,
-  ty: number
-): NeighborMask {
-  const hasAny = (x: number, y: number) => Boolean(bgTiles[tileKey(x, y)]);
+  ty: number,
+  solidTiles?: Record<string, TileCode>,
+  fgTiles?: Record<string, FgTileCode>
+): {
+  m: NeighborMask;
+  solidN: boolean;
+  solidS: boolean;
+  solidE: boolean;
+  solidW: boolean;
+} {
+  const isCoverOrSolid = (x: number, y: number) => {
+    const k = tileKey(x, y);
+    return Boolean((solidTiles && isSolidTile(solidTiles[k])) || (fgTiles && fgTiles[k]));
+  };
+  const hasConnected = (x: number, y: number) =>
+    Boolean(bgTiles[tileKey(x, y)]) || isCoverOrSolid(x, y);
+
   return {
-    n: hasAny(tx, ty - 1),
-    s: hasAny(tx, ty + 1),
-    e: hasAny(tx + 1, ty),
-    w: hasAny(tx - 1, ty),
-    ne: hasAny(tx + 1, ty - 1),
-    nw: hasAny(tx - 1, ty - 1),
-    se: hasAny(tx + 1, ty + 1),
-    sw: hasAny(tx - 1, ty + 1),
+    m: {
+      n: hasConnected(tx, ty - 1),
+      s: hasConnected(tx, ty + 1),
+      e: hasConnected(tx + 1, ty),
+      w: hasConnected(tx - 1, ty),
+      ne: hasConnected(tx + 1, ty - 1),
+      nw: hasConnected(tx - 1, ty - 1),
+      se: hasConnected(tx + 1, ty + 1),
+      sw: hasConnected(tx - 1, ty + 1),
+    },
+    solidN: isCoverOrSolid(tx, ty - 1),
+    solidS: isCoverOrSolid(tx, ty + 1),
+    solidE: isCoverOrSolid(tx + 1, ty),
+    solidW: isCoverOrSolid(tx - 1, ty),
   };
 }
 
 /**
- * Seamless auto-tiling background wall blocks drawn behind foreground tiles and players.
- * Shaded deeper with subtle recessed borders so foreground terrain, gravity fields,
- * interactive objects, and characters read crisply on top.
+ * Terraria-style seamless auto-tiling background wall blocks drawn behind foreground tiles and players.
+ * Extends 8px underneath adjacent solid & foreground blocks so rounded terrain corners sit cleanly
+ * over the background wall with zero sky triangle gaps.
  */
 export function drawBgTile(
   ctx: CanvasRenderingContext2D,
@@ -1127,36 +1257,71 @@ export function drawBgTile(
   tx: number,
   ty: number,
   code: BgTileCode,
-  options?: { lowSpec?: boolean }
+  options?: {
+    lowSpec?: boolean;
+    solidTiles?: Record<string, TileCode>;
+    fgTiles?: Record<string, FgTileCode>;
+  }
 ) {
   const s = TILE_SIZE;
   const x = tx * s;
   const y = ty * s;
-  const m = getBgNeighborMask(bgTiles, tx, ty);
+  const { m, solidN, solidS, solidE, solidW } = getBgNeighborMask(
+    bgTiles,
+    tx,
+    ty,
+    options?.solidTiles,
+    options?.fgTiles
+  );
   const lowSpec = Boolean(options?.lowSpec);
+
+  // Terraria-style under-bleed: extend behind adjacent solid/foreground blocks so rounded corners never expose sky,
+  // while never poking diagonally into open sky when a diagonal neighbor is empty.
+  const padL = solidW ? BG_TERRARIA_BLEED : 0;
+  const padR = solidE ? BG_TERRARIA_BLEED : 0;
+  const padT = solidN ? BG_TERRARIA_BLEED : 0;
+  const padB = solidS ? BG_TERRARIA_BLEED : 0;
+  const bx = x - padL;
+  const by = y - padT;
+  const bw = s + padL + padR;
+  const bh = s + padT + padB;
+
+  const traceTerrariaBgPath = (rTL: number, rTR: number, rBR: number, rBL: number) => {
+    traceRoundedRect(ctx, x, y, s, s, rTL, rTR, rBR, rBL);
+    if (padL > 0) ctx.rect(x - padL, y, padL, s);
+    if (padR > 0) ctx.rect(x + s, y, padR, s);
+    if (padT > 0) ctx.rect(x, y - padT, s, padT);
+    if (padB > 0) ctx.rect(x, y + s, s, padB);
+    if (padL > 0 && padT > 0 && m.nw) ctx.rect(x - padL, y - padT, padL, padT);
+    if (padR > 0 && padT > 0 && m.ne) ctx.rect(x + s, y - padT, padR, padT);
+    if (padR > 0 && padB > 0 && m.se) ctx.rect(x + s, y + s, padR, padB);
+    if (padL > 0 && padB > 0 && m.sw) ctx.rect(x - padL, y + s, padL, padB);
+  };
 
   if (code === 'bg_l') {
     // Open lattice window grate with sky peeking through
     ctx.save();
+    traceTerrariaBgPath(0, 0, 0, 0);
+    ctx.clip();
     ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(bx, by, bw, bh);
 
     // Recessed lattice cross-bars
     ctx.fillStyle = '#334155';
-    ctx.fillRect(x + s * 0.5 - 1.5, y, 3, s);
-    ctx.fillRect(x, y + s * 0.5 - 1.5, s, 3);
+    ctx.fillRect(x + s * 0.5 - 1.5, by, 3, bh);
+    ctx.fillRect(bx, y + s * 0.5 - 1.5, bw, 3);
     if (!lowSpec) {
       ctx.fillStyle = 'rgba(148, 163, 184, 0.25)';
-      ctx.fillRect(x + s * 0.5 - 1.5, y, 1, s);
-      ctx.fillRect(x, y + s * 0.5 - 1.5, s, 1);
+      ctx.fillRect(x + s * 0.5 - 1.5, by, 1, bh);
+      ctx.fillRect(bx, y + s * 0.5 - 1.5, bw, 1);
     }
 
-    // Outer frame sill on exposed edges
+    // Outer frame sill only on open sky-exposed edges
     ctx.fillStyle = '#1e293b';
-    if (!m.n) ctx.fillRect(x, y, s, 3);
-    if (!m.s) ctx.fillRect(x, y + s - 3, s, 3);
-    if (!m.w) ctx.fillRect(x, y, 3, s);
-    if (!m.e) ctx.fillRect(x + s - 3, y, 3, s);
+    if (!m.n) ctx.fillRect(bx, by, bw, 3);
+    if (!m.s) ctx.fillRect(bx, by + bh - 3, bw, 3);
+    if (!m.w) ctx.fillRect(bx, by, 3, bh);
+    if (!m.e) ctx.fillRect(bx + bw - 3, by, 3, bh);
     ctx.restore();
     return;
   }
@@ -1170,13 +1335,17 @@ export function drawBgTile(
       bg_i: { fill: '#0e3f63', edge: '#072740' },
     };
     const pal = flatPalette[code];
+    ctx.save();
+    traceTerrariaBgPath(0, 0, 0, 0);
+    ctx.clip();
     ctx.fillStyle = pal.fill;
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(bx, by, bw, bh);
     ctx.fillStyle = pal.edge;
-    if (!m.n) ctx.fillRect(x, y, s, 3);
-    if (!m.s) ctx.fillRect(x, y + s - 3, s, 3);
-    if (!m.w) ctx.fillRect(x, y, 3, s);
-    if (!m.e) ctx.fillRect(x + s - 3, y, 3, s);
+    if (!m.n) ctx.fillRect(bx, by, bw, 3);
+    if (!m.s) ctx.fillRect(bx, by + bh - 3, bw, 3);
+    if (!m.w) ctx.fillRect(bx, by, 3, bh);
+    if (!m.e) ctx.fillRect(bx + bw - 3, by, 3, bh);
+    ctx.restore();
     return;
   }
 
@@ -1188,49 +1357,49 @@ export function drawBgTile(
   const rBL = !m.s && !m.w ? r : 0;
 
   ctx.save();
-  traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
+  traceTerrariaBgPath(rTL, rTR, rBR, rBL);
   ctx.clip();
 
   if (code === 'bg_s') {
     // Recessed Temple Stone Wall
     ctx.fillStyle = '#273244';
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(bx, by, bw, bh);
     ctx.fillStyle = seed > 0.5 ? 'rgba(15, 23, 42, 0.22)' : 'rgba(148, 163, 184, 0.06)';
     ctx.fillRect(x + 2, y + 2, s * 0.45, s * 0.44);
     ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(x, y + s * 0.5);
-    ctx.lineTo(x + s, y + s * 0.5);
+    ctx.moveTo(bx, y + s * 0.5);
+    ctx.lineTo(bx + bw, y + s * 0.5);
     const j1 = (tx + ty) % 2 === 0 ? s * 0.5 : s * 0.22;
     const j2 = (tx + ty) % 2 === 0 ? s * 0.18 : s * 0.72;
-    ctx.moveTo(x + j1, y);
+    ctx.moveTo(x + j1, by);
     ctx.lineTo(x + j1, y + s * 0.5);
     ctx.moveTo(x + j2, y + s * 0.5);
-    ctx.lineTo(x + j2, y + s);
+    ctx.lineTo(x + j2, by + bh);
     ctx.stroke();
   } else if (code === 'bg_w') {
     // Recessed Timber Planks Wall
     ctx.fillStyle = '#4a2810';
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(bx, by, bw, bh);
     ctx.fillStyle = '#3d200c';
-    ctx.fillRect(x, y + 10, s, 2);
-    ctx.fillRect(x, y + 21, s, 2);
+    ctx.fillRect(bx, y + 10, bw, 2);
+    ctx.fillRect(bx, y + 21, bw, 2);
     ctx.fillStyle = 'rgba(251, 191, 36, 0.07)';
-    ctx.fillRect(x, y + 2, s, 2);
-    ctx.fillRect(x, y + 13, s, 2);
-    ctx.fillRect(x, y + 24, s, 2);
-    // Staggered vertical plank seams + tiny rivets
+    ctx.fillRect(bx, y + 2, bw, 2);
+    ctx.fillRect(bx, y + 13, bw, 2);
+    ctx.fillRect(bx, y + 24, bw, 2);
+    // Staggered vertical plank seams
     const seam1 = (tx + ty) % 2 === 0 ? 12 : 22;
     const seam2 = (tx + ty) % 2 === 0 ? 24 : 8;
     ctx.fillStyle = '#291407';
-    ctx.fillRect(x + seam1, y, 1.5, 11);
+    ctx.fillRect(x + seam1, by, 1.5, 11 + padT);
     ctx.fillRect(x + seam2, y + 11, 1.5, 11);
-    ctx.fillRect(x + seam1, y + 22, 1.5, 10);
+    ctx.fillRect(x + seam1, y + 22, 1.5, 10 + padB);
   } else if (code === 'bg_b') {
     // Recessed Fortress Brick Wall
     ctx.fillStyle = '#5b2329';
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(bx, by, bw, bh);
     if (seed > 0.55) {
       ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
       ctx.fillRect(x, y + 8, s * 0.5, 8);
@@ -1241,7 +1410,7 @@ export function drawBgTile(
     ctx.fillStyle = '#2e1115';
     for (let row = 0; row < 4; row++) {
       const ry = y + row * 8;
-      ctx.fillRect(x, ry, s, 1.5);
+      ctx.fillRect(bx, ry, bw, 1.5);
       const offset = (row + tx) % 2 === 0 ? 15 : 5;
       ctx.fillRect(x + offset, ry, 1.5, 8);
       if (offset < 10) {
@@ -1251,7 +1420,7 @@ export function drawBgTile(
   } else if (code === 'bg_d') {
     // Recessed Cavern Soil Wall
     ctx.fillStyle = '#3b2010';
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(bx, by, bw, bh);
     ctx.fillStyle = 'rgba(20, 8, 3, 0.32)';
     ctx.beginPath();
     ctx.ellipse(x + 8 + seed * 10, y + 10 + hash2D(tx, ty + 5) * 10, 4.5, 2.5, seed, 0, Math.PI * 2);
@@ -1261,7 +1430,7 @@ export function drawBgTile(
   } else if (code === 'bg_i') {
     // Recessed Glacial Frost Wall
     ctx.fillStyle = '#0e3f63';
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(bx, by, bw, bh);
     ctx.fillStyle = 'rgba(125, 211, 252, 0.12)';
     ctx.beginPath();
     ctx.moveTo(x + 2, y);
@@ -1270,17 +1439,17 @@ export function drawBgTile(
     ctx.lineTo(x, y + 2);
     ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = 'rgba(7, 30, 52, 0.4)';
+    ctx.strokeStyle = 'rgba(7, 30, 52, 0.35)';
     ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, s - 1, s - 1);
   }
 
-  // Subtle dark recessed edge framing on exposed sides so background walls have crisp silhouette
+  // Subtle dark recessed edge framing strictly on open sky-exposed sides (never against solid blocks!)
   ctx.fillStyle = 'rgba(2, 6, 23, 0.42)';
-  if (!m.n) ctx.fillRect(x, y, s, 2.5);
-  if (!m.s) ctx.fillRect(x, y + s - 2.5, s, 2.5);
-  if (!m.w) ctx.fillRect(x, y, 2.5, s);
-  if (!m.e) ctx.fillRect(x + s - 2.5, y, 2.5, s);
+  if (!m.n) ctx.fillRect(bx, by, bw, 2.5);
+  if (!m.s) ctx.fillRect(bx, by + bh - 2.5, bw, 2.5);
+  if (!m.w) ctx.fillRect(bx, by, 2.5, bh);
+  if (!m.e) ctx.fillRect(bx + bw - 2.5, by, 2.5, bh);
 
   ctx.restore();
 }

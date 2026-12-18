@@ -736,7 +736,9 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               {displayedLevels.map((lvl) => {
                 const onlineCount = roomCounts[lvl.id] || 0;
                 const tileCount =
-                  Object.keys(lvl.tiles).length + Object.keys(lvl.bgTiles ?? {}).length;
+                  Object.keys(lvl.tiles).length +
+                  Object.keys(lvl.bgTiles ?? {}).length +
+                  Object.keys(lvl.fgTiles ?? {}).length;
                 const isOwner = lvl.ownerId === profile.uid;
                 const canEdit = isOwner || (lvl.isPublic && lvl.allowCollab);
 
@@ -752,6 +754,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                       <LevelThumbnail
                         tiles={lvl.tiles}
                         bgTiles={lvl.bgTiles}
+                        fgTiles={lvl.fgTiles}
                         theme={lvl.theme}
                         perfMode={perfMode}
                       />
