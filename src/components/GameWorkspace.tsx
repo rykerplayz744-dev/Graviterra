@@ -1226,8 +1226,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           if (held.has('d') || held.has('arrowright')) cam.x += panSpeed * dt;
           if (held.has('w') || held.has('arrowup')) cam.y -= panSpeed * dt;
           if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
-          cam.x = Math.max(-64, Math.min(Math.max(0, worldW - w + 64), cam.x));
-          cam.y = Math.max(-64, Math.min(Math.max(0, worldH - h + 64), cam.y));
+          cam.x = Math.max(-w * 0.5, Math.min(worldW - w * 0.5, cam.x));
+          cam.y = Math.max(-h * 0.5, Math.min(worldH - h * 0.5, cam.y));
         }
 
         // Broadcast multiplayer presence
@@ -1608,8 +1608,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         if (held.has('d') || held.has('arrowright')) cam.x += panSpeed * dt;
         if (held.has('w') || held.has('arrowup')) cam.y -= panSpeed * dt;
         if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
-        cam.x = Math.max(-64, Math.min(Math.max(0, worldW - viewW + 64), cam.x));
-        cam.y = Math.max(-64, Math.min(Math.max(0, worldH - viewH + 64), cam.y));
+        cam.x = Math.max(-viewW * 0.5, Math.min(worldW - viewW * 0.5, cam.x));
+        cam.y = Math.max(-viewH * 0.5, Math.min(worldH - viewH * 0.5, cam.y));
 
         // Update particles in build mode too
         for (let i = particlesRef.current.length - 1; i >= 0; i--) {
