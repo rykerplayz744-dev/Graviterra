@@ -489,6 +489,47 @@ export async function fetchMyLevels(uid: string): Promise<LevelRecord[]> {
   return levels;
 }
 
+export async function fetchAllLevelsForAdmin(uid: string): Promise<LevelRecord[]> {
+  const byId = new Map<string, LevelRecord>();
+  const addLevels = (list: LevelRecord[]) => {
+    for (const lvl of list) {
+      if (!byId.has(lvl.id)) {
+        byId.set(lvl.id, lvl);
+      }
+    }
+  };
+
+  try {
+    const [pubRes, myRes] = await Promise.all([
+      supabase
+        .from('levels')
+        .select('*')
+        .eq('is_public', true)
+        .order('updated_at', { ascending: false })
+        .limit(100),
+      supabase
+        .from('levels')
+        .select('*')
+        .eq('owner_id', uid)
+        .order('updated_at', { ascending: false })
+        .limit(100),
+    ]);
+
+    if (!myRes.error && myRes.data) {
+      addLevels((myRes.data as SupabaseLevelRow[]).map(rowToLevel));
+    }
+    if (!pubRes.error && pubRes.data) {
+      addLevels((pubRes.data as SupabaseLevelRow[]).map(rowToLevel));
+    }
+  } catch {
+    addLevels(readCachedMyLevels(uid));
+    addLevels(readCachedPublicLevels());
+  }
+
+  addLevels(readLocalOfflineLevels(uid));
+  return Array.from(byId.values());
+}
+
 export async function getLevelById(levelId: string): Promise<LevelRecord | null> {
   const cleaned = levelId.trim();
   if (!cleaned) return null;

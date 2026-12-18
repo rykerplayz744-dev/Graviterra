@@ -152,6 +152,17 @@ class SoundSynth {
   public playEraseTile() {
     this.tone(320, 170, 0.06, 'sine', 0.07);
   }
+
+  public playSquirt() {
+    // Bubbly water-gun squirt blip
+    this.tone(420, 920, 0.075, 'sine', 0.09);
+    this.tone(760, 340, 0.06, 'triangle', 0.055, 0.025);
+  }
+
+  public playDoorWarp() {
+    this.tone(392, 587.33, 0.14, 'sine', 0.11, 0);
+    this.tone(587.33, 880, 0.18, 'triangle', 0.1, 0.06);
+  }
 }
 
 export const soundFX = new SoundSynth();
