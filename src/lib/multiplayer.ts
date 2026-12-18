@@ -1,18 +1,20 @@
+import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
   AnyTileCode,
   EditorTool,
+  LEVEL_HEIGHT,
+  MAX_LEVEL_WIDTH,
   PlayerProfile,
   PlayMode,
   RemotePlayer,
   TilePatch,
+  VALID_BG_TILE_CODES,
+  VALID_TILE_CODES,
 } from '../types/game';
-import {
-  removeFallbackPresence,
-  subscribeToFallbackPresence,
-  upsertFallbackPresence,
-} from './levelService';
+import { isLocalOnlyLevelId, sanitizeColor, sanitizeUsername } from './levelService';
+import { supabase } from './supabase';
 
-export type TransportMode = 'connecting' | 'websocket' | 'firestore';
+export type TransportMode = 'connecting' | 'websocket' | 'supabase';
 
 export interface MultiplayerCallbacks {
   onPlayersChange: (players: Map<string, RemotePlayer>) => void;
@@ -37,6 +39,18 @@ export interface LocalPlayerSnapshot {
   selectedTile: EditorTool;
 }
 
+const VALID_ANIM_STATES = new Set<LocalPlayerSnapshot['animState']>([
+  'idle',
+  'run',
+  'jump',
+  'fall',
+]);
+
+function clampNum(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
 export class MultiplayerSession {
   private ws: WebSocket | null = null;
   private closed = false;
@@ -44,10 +58,10 @@ export class MultiplayerSession {
   private wsAttempts = 0;
   private transport: TransportMode = 'connecting';
   private players = new Map<string, RemotePlayer>();
-  private fallbackUnsub: (() => void) | null = null;
-  private lastFallbackWrite = 0;
-  private fallbackWriteInFlight = false;
-  private lastFallbackSnapshot: LocalPlayerSnapshot | null = null;
+  private sbChannel: RealtimeChannel | null = null;
+  private sbSubscribed = false;
+  private lastSbBroadcast = 0;
+  private lastSbSnapshot: LocalPlayerSnapshot | null = null;
   private lastWsStateSend = 0;
   private lastWsSnapshot: LocalPlayerSnapshot | null = null;
 
@@ -56,7 +70,9 @@ export class MultiplayerSession {
     private profile: PlayerProfile,
     private callbacks: MultiplayerCallbacks
   ) {
-    this.connectWebSocket();
+    if (!isLocalOnlyLevelId(this.roomId)) {
+      this.connectWebSocket();
+    }
   }
 
   private setTransport(mode: TransportMode) {
@@ -83,7 +99,7 @@ export class MultiplayerSession {
       ws.onopen = () => {
         window.clearTimeout(openTimeout);
         this.wsAttempts = 0;
-        this.stopFallbackPresence();
+        this.stopSupabaseRealtime();
         this.setTransport('websocket');
         ws.send(
           JSON.stringify({
@@ -192,12 +208,12 @@ export class MultiplayerSession {
         window.clearTimeout(openTimeout);
         if (this.closed) return;
         this.wsAttempts += 1;
-        // Immediately enable Cloud Sync on first failed WS handshake (e.g. Vercel static hosting)
+        // Immediately switch to Supabase Realtime Broadcast on static hosting (e.g. Vercel)
         if (this.wsAttempts >= 1) {
-          this.startFallbackPresence();
+          this.startSupabaseRealtime();
         }
-        if (this.wsAttempts <= 4) {
-          const delay = Math.min(12000, 2500 * this.wsAttempts);
+        if (this.wsAttempts <= 2) {
+          const delay = 3000 * this.wsAttempts;
           this.reconnectTimer = window.setTimeout(() => {
             this.connectWebSocket();
           }, delay);
@@ -208,30 +224,190 @@ export class MultiplayerSession {
         ws.close();
       };
     } catch {
-      this.startFallbackPresence();
+      this.startSupabaseRealtime();
     }
   }
 
-  private startFallbackPresence() {
-    if (this.closed || this.fallbackUnsub) return;
-    this.setTransport('firestore');
-    this.fallbackUnsub = subscribeToFallbackPresence(
-      this.roomId,
-      this.profile.uid,
-      (peers) => {
-        this.players.clear();
-        for (const p of peers) {
-          this.players.set(p.uid, p);
+  private startSupabaseRealtime() {
+    if (this.closed || this.sbChannel || isLocalOnlyLevelId(this.roomId)) return;
+    this.setTransport('supabase');
+
+    const channel = supabase.channel(`graviterra_room_${this.roomId}`, {
+      config: {
+        broadcast: { self: false },
+        presence: { key: this.profile.uid },
+      },
+    });
+
+    channel.on('presence', { event: 'sync' }, () => {
+      const state = channel.presenceState<Record<string, unknown>>();
+      const activeIds = new Set<string>();
+
+      for (const [key, entries] of Object.entries(state)) {
+        if (!key || key === this.profile.uid) continue;
+        const first = Array.isArray(entries) ? entries[0] : undefined;
+        if (!first) continue;
+        activeIds.add(key);
+        if (!this.players.has(key)) {
+          this.players.set(key, {
+            uid: key,
+            username: sanitizeUsername(typeof first.username === 'string' ? first.username : 'Player'),
+            avatarColor: sanitizeColor(typeof first.avatarColor === 'string' ? first.avatarColor : undefined),
+            mode: first.mode === 'play' ? 'play' : 'build',
+            x: 160,
+            y: 640,
+            vx: 0,
+            vy: 0,
+            gravX: 0,
+            gravY: 1,
+            facing: 1,
+            grounded: true,
+            animState: 'idle',
+            cursorTileX: null,
+            cursorTileY: null,
+            selectedTile: 'g',
+            lastSeen: Date.now(),
+          });
         }
+      }
+
+      for (const existingId of Array.from(this.players.keys())) {
+        if (!activeIds.has(existingId)) {
+          this.players.delete(existingId);
+        }
+      }
+      this.callbacks.onPlayersChange(new Map(this.players));
+    });
+
+    channel.on('broadcast', { event: 'player:state' }, ({ payload }) => {
+      if (!payload || typeof payload !== 'object') return;
+      const p = payload as Record<string, unknown>;
+      const uid = typeof p.uid === 'string' ? p.uid : '';
+      if (!uid || uid === this.profile.uid) return;
+
+      const prev = this.players.get(uid);
+      const gravX = p.gravX === -1 || p.gravX === 1 ? p.gravX : 0;
+      const gravY = gravX === 0 ? (p.gravY === -1 ? -1 : 1) : 0;
+      const animState = VALID_ANIM_STATES.has(p.animState as LocalPlayerSnapshot['animState'])
+        ? (p.animState as LocalPlayerSnapshot['animState'])
+        : 'idle';
+      const cursorTileX =
+        typeof p.cursorTileX === 'number' &&
+        Number.isFinite(p.cursorTileX) &&
+        p.cursorTileX >= 0 &&
+        p.cursorTileX < MAX_LEVEL_WIDTH
+          ? Math.floor(p.cursorTileX)
+          : null;
+      const cursorTileY =
+        typeof p.cursorTileY === 'number' &&
+        Number.isFinite(p.cursorTileY) &&
+        p.cursorTileY >= 0 &&
+        p.cursorTileY < LEVEL_HEIGHT
+          ? Math.floor(p.cursorTileY)
+          : null;
+
+      this.players.set(uid, {
+        uid,
+        username: sanitizeUsername(typeof p.username === 'string' ? p.username : prev?.username || 'Player'),
+        avatarColor: sanitizeColor(
+          typeof p.avatarColor === 'string' ? p.avatarColor : prev?.avatarColor
+        ),
+        mode: p.mode === 'play' ? 'play' : 'build',
+        x: clampNum(p.x, -400, 9000, prev?.x ?? 160),
+        y: clampNum(p.y, -400, 2400, prev?.y ?? 640),
+        vx: clampNum(p.vx, -1600, 1600, 0),
+        vy: clampNum(p.vy, -1600, 1600, 0),
+        gravX,
+        gravY,
+        facing: p.facing === -1 ? -1 : 1,
+        grounded: Boolean(p.grounded),
+        animState,
+        cursorTileX,
+        cursorTileY,
+        selectedTile: prev?.selectedTile ?? 'g',
+        emote: prev?.emote,
+        emoteUntil: prev?.emoteUntil,
+        lastSeen: Date.now(),
+      });
+      this.callbacks.onPlayersChange(new Map(this.players));
+    });
+
+    channel.on('broadcast', { event: 'tile:patch' }, ({ payload }) => {
+      if (!payload || typeof payload !== 'object') return;
+      const p = payload as Record<string, unknown>;
+      const byUid = typeof p.byUid === 'string' ? p.byUid : '';
+      if (byUid === this.profile.uid) return;
+      const x = typeof p.x === 'number' && Number.isInteger(p.x) ? p.x : -1;
+      const y = typeof p.y === 'number' && Number.isInteger(p.y) ? p.y : -1;
+      if (x < 0 || x >= MAX_LEVEL_WIDTH || y < 0 || y >= LEVEL_HEIGHT) return;
+
+      const layer: 'fg' | 'bg' = p.layer === 'bg' ? 'bg' : 'fg';
+      let code: AnyTileCode | null = null;
+      if (p.code !== null && p.code !== undefined) {
+        if (layer === 'bg' && VALID_BG_TILE_CODES.has(p.code as never)) {
+          code = p.code as AnyTileCode;
+        } else if (layer === 'fg' && VALID_TILE_CODES.has(p.code as never)) {
+          code = p.code as AnyTileCode;
+        } else {
+          return;
+        }
+      }
+
+      this.callbacks.onTilePatch({
+        x,
+        y,
+        code,
+        layer,
+        byUid,
+        byName: sanitizeUsername(typeof p.byName === 'string' ? p.byName : 'Collaborator'),
+      });
+    });
+
+    channel.on('broadcast', { event: 'room:sync_playtest' }, ({ payload }) => {
+      const p = payload as Record<string, unknown> | undefined;
+      if (p && p.byUid === this.profile.uid) return;
+      this.callbacks.onSyncPlaytest(
+        sanitizeUsername(typeof p?.byName === 'string' ? p.byName : 'Teammate')
+      );
+    });
+
+    channel.on('broadcast', { event: 'player:emote' }, ({ payload }) => {
+      if (!payload || typeof payload !== 'object') return;
+      const p = payload as Record<string, unknown>;
+      const uid = typeof p.uid === 'string' ? p.uid : '';
+      const emote = typeof p.emote === 'string' ? p.emote.slice(0, 24) : '';
+      const peer = this.players.get(uid);
+      if (peer && emote) {
+        this.players.set(uid, {
+          ...peer,
+          emote,
+          emoteUntil: Date.now() + 2600,
+        });
         this.callbacks.onPlayersChange(new Map(this.players));
       }
-    );
+    });
+
+    channel.subscribe((status) => {
+      if (status === 'SUBSCRIBED') {
+        this.sbSubscribed = true;
+        void channel.track({
+          uid: this.profile.uid,
+          username: this.profile.username,
+          avatarColor: this.profile.avatarColor,
+          mode: 'build',
+        });
+      }
+    });
+
+    this.sbChannel = channel;
   }
 
-  private stopFallbackPresence() {
-    if (this.fallbackUnsub) {
-      this.fallbackUnsub();
-      this.fallbackUnsub = null;
+  private stopSupabaseRealtime() {
+    this.sbSubscribed = false;
+    if (this.sbChannel) {
+      const ch = this.sbChannel;
+      this.sbChannel = null;
+      void supabase.removeChannel(ch);
     }
   }
 
@@ -269,44 +445,48 @@ export class MultiplayerSession {
       return;
     }
 
-    // Firestore serverless Cloud Sync: ~5.5Hz (180ms) while active with in-flight guard, 10s idle keepalive
-    if (this.transport === 'firestore') {
-      if (this.fallbackWriteInFlight) return;
+    // Supabase Realtime Broadcast: ~25Hz (40ms) while moving with ZERO database writes!
+    if (this.transport === 'supabase' && this.sbChannel && this.sbSubscribed) {
+      // Skip broadcasts when nobody else is in the room (saves Realtime message quota too)
+      if (this.players.size === 0 && this.lastSbSnapshot !== null) {
+        if (now - this.lastSbBroadcast < 2500) return;
+      }
 
-      const prev = this.lastFallbackSnapshot;
+      const prev = this.lastSbSnapshot;
       const urgentChange =
         !prev ||
         prev.mode !== snapshot.mode ||
         prev.gravX !== snapshot.gravX ||
         prev.gravY !== snapshot.gravY;
-      const activeChange = this.hasSnapshotChanged(prev, snapshot, 2);
-      const elapsed = now - this.lastFallbackWrite;
+      const activeChange = this.hasSnapshotChanged(prev, snapshot, 1);
+      const elapsed = now - this.lastSbBroadcast;
 
-      const shouldSend =
-        urgentChange ||
-        (activeChange && elapsed >= 180) ||
-        elapsed >= 10000;
-
+      const shouldSend = urgentChange || (activeChange && elapsed >= 40) || elapsed >= 2000;
       if (!shouldSend) return;
 
-      this.lastFallbackWrite = now;
-      this.lastFallbackSnapshot = { ...snapshot };
-      this.fallbackWriteInFlight = true;
+      this.lastSbBroadcast = now;
+      this.lastSbSnapshot = { ...snapshot };
 
-      void upsertFallbackPresence(this.roomId, this.profile, {
-        mode: snapshot.mode,
-        x: snapshot.x,
-        y: snapshot.y,
-        vx: snapshot.vx,
-        vy: snapshot.vy,
-        gravX: snapshot.gravX,
-        gravY: snapshot.gravY,
-        facing: snapshot.facing,
-        animState: snapshot.animState,
-        cursorTileX: snapshot.cursorTileX,
-        cursorTileY: snapshot.cursorTileY,
-      }).finally(() => {
-        this.fallbackWriteInFlight = false;
+      void this.sbChannel.send({
+        type: 'broadcast',
+        event: 'player:state',
+        payload: {
+          uid: this.profile.uid,
+          username: this.profile.username,
+          avatarColor: this.profile.avatarColor,
+          mode: snapshot.mode,
+          x: Math.round(snapshot.x),
+          y: Math.round(snapshot.y),
+          vx: Math.round(snapshot.vx),
+          vy: Math.round(snapshot.vy),
+          gravX: snapshot.gravX,
+          gravY: snapshot.gravY,
+          facing: snapshot.facing,
+          grounded: snapshot.grounded,
+          animState: snapshot.animState,
+          cursorTileX: snapshot.cursorTileX,
+          cursorTileY: snapshot.cursorTileY,
+        },
       });
     }
   }
@@ -322,18 +502,56 @@ export class MultiplayerSession {
           layer,
         })
       );
+      return;
+    }
+
+    if (this.transport === 'supabase' && this.sbChannel && this.sbSubscribed) {
+      void this.sbChannel.send({
+        type: 'broadcast',
+        event: 'tile:patch',
+        payload: {
+          x,
+          y,
+          code,
+          layer,
+          byUid: this.profile.uid,
+          byName: this.profile.username,
+        },
+      });
     }
   }
 
   public sendSyncPlaytest() {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'room:sync_playtest' }));
+      return;
+    }
+    if (this.transport === 'supabase' && this.sbChannel && this.sbSubscribed) {
+      void this.sbChannel.send({
+        type: 'broadcast',
+        event: 'room:sync_playtest',
+        payload: {
+          byUid: this.profile.uid,
+          byName: this.profile.username,
+        },
+      });
     }
   }
 
   public sendEmote(emote: string) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'player:emote', emote }));
+      return;
+    }
+    if (this.transport === 'supabase' && this.sbChannel && this.sbSubscribed) {
+      void this.sbChannel.send({
+        type: 'broadcast',
+        event: 'player:emote',
+        payload: {
+          uid: this.profile.uid,
+          emote,
+        },
+      });
     }
   }
 
@@ -343,16 +561,13 @@ export class MultiplayerSession {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.stopFallbackPresence();
+    this.stopSupabaseRealtime();
     if (this.ws) {
       if (this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: 'room:leave' }));
       }
       this.ws.close();
       this.ws = null;
-    }
-    if (this.transport === 'firestore') {
-      void removeFallbackPresence(this.roomId, this.profile.uid);
     }
     this.players.clear();
   }

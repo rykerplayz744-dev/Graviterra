@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import { auth } from './lib/firebase';
-import { ensureUserAccount, getLevelById } from './lib/levelService';
+import type { User } from '@supabase/supabase-js';
+import { formatSupabaseError, isMissingSchemaError, supabase } from './lib/supabase';
+import {
+  buildFallbackProfileFromUser,
+  ensureUserAccount,
+  getLevelById,
+} from './lib/levelService';
 import { PerfMode, readPerfModeCookie, writePerfModeCookie } from './lib/preferences';
 import { LevelRecord, PlayerProfile } from './types/game';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -15,6 +19,8 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<PlayerProfile | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
+  const [needsSchemaSetup, setNeedsSchemaSetup] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
   const [perfMode, setPerfMode] = useState<PerfMode>(() => readPerfModeCookie());
 
   const [activeLevel, setActiveLevel] = useState<LevelRecord | null>(null);
@@ -26,40 +32,74 @@ export default function App() {
   };
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
+    let mounted = true;
+
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      setUser(data.session?.user ?? null);
       setAuthReady(true);
-      if (!firebaseUser) {
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return;
+      const nextUser = session?.user ?? null;
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
         setProfile(null);
         setActiveLevel(null);
+        setNeedsSchemaSetup(false);
+        setAccountError(null);
       }
     });
-    return unsub;
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
     if (!authReady || !user) return;
     let canceled = false;
     setLoadingProfile(true);
+    setAccountError(null);
 
     void (async () => {
       try {
         const playerProfile = await ensureUserAccount(user);
         if (canceled) return;
         setProfile(playerProfile);
+        setNeedsSchemaSetup(false);
 
         // Deep-link support (?level=lvl_...) so shared links drop friends right into the room
         const params = new URLSearchParams(window.location.search);
         const sharedId = params.get('level');
         if (sharedId) {
-          const found = await getLevelById(sharedId);
-          if (!canceled && found) {
-            setActiveLevel(found);
-            setStartPlayMode(false);
+          try {
+            const found = await getLevelById(sharedId);
+            if (!canceled && found) {
+              setActiveLevel(found);
+              setStartPlayMode(false);
+            }
+          } catch {
+            // Non-fatal deep link fetch failure
           }
         }
       } catch (err) {
-        console.error('Failed to initialize account:', err);
+        console.error('Failed to initialize Supabase profile:', err);
+        if (canceled) return;
+        if (isMissingSchemaError(err)) {
+          // Let the user into the lobby immediately so they can copy/run the SQL setup script
+          setProfile(buildFallbackProfileFromUser(user));
+          setNeedsSchemaSetup(true);
+        } else {
+          setAccountError(
+            formatSupabaseError(err, 'Could not load your account right now. Please try again.')
+          );
+        }
       } finally {
         if (!canceled) setLoadingProfile(false);
       }
@@ -97,7 +137,11 @@ export default function App() {
   return (
     <ErrorBoundary>
       {!user || !profile ? (
-        <LoginScreen perfMode={perfMode} onChangePerfMode={handleChangePerfMode} />
+        <LoginScreen
+          perfMode={perfMode}
+          onChangePerfMode={handleChangePerfMode}
+          accountError={accountError}
+        />
       ) : activeLevel ? (
         <GameWorkspace
           key={activeLevel.id}
@@ -111,6 +155,8 @@ export default function App() {
         <LobbyScreen
           profile={profile}
           perfMode={perfMode}
+          needsSchemaSetup={needsSchemaSetup}
+          onNeedsSchemaSetupChange={setNeedsSchemaSetup}
           onChangePerfMode={handleChangePerfMode}
           onProfileUpdate={setProfile}
           onOpenLevel={handleOpenLevel}

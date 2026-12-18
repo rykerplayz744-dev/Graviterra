@@ -1,22 +1,4 @@
-import { User } from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  increment,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
+import type { User } from '@supabase/supabase-js';
 import {
   AVATAR_COLORS,
   BgTileCode,
@@ -28,17 +10,24 @@ import {
   MAX_TILES_PER_LEVEL,
   MIN_LEVEL_WIDTH,
   PlayerProfile,
-  PlayMode,
-  RemotePlayer,
   TileCode,
   VALID_BG_TILE_CODES,
   VALID_TILE_CODES,
   isTerrainTile,
   parseTileKey,
 } from '../types/game';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { formatSupabaseError, supabase } from './supabase';
 
 const VALID_THEMES = new Set<LevelTheme>(['meadow', 'sunset', 'twilight', 'alpine']);
+const PROFILE_CACHE_PREFIX = 'graviterra_sb_profile_v1_';
+const PUBLIC_LEVELS_CACHE_KEY = 'graviterra_public_levels_v1';
+const MY_LEVELS_CACHE_PREFIX = 'graviterra_my_levels_v1_';
+const LOCAL_LEVELS_PREFIX = 'graviterra_local_levels_v1_';
+const LOCAL_DRAFT_PREFIX = 'graviterra_draft_v1_';
+
+export function isLocalOnlyLevelId(levelId: string): boolean {
+  return levelId.startsWith('local_');
+}
 
 export function sanitizeUsername(raw: string | null | undefined): string {
   const cleaned = (raw || 'Explorer').replace(/[^\w\s-]/g, '').trim();
@@ -74,10 +63,11 @@ export function sanitizeLevelWidth(raw: unknown): number {
 }
 
 export function sanitizeTilesMap(
-  tiles: Record<string, TileCode>,
+  tiles: Record<string, TileCode> | undefined,
   maxWidth = MAX_LEVEL_WIDTH
 ): Record<string, TileCode> {
   const clean: Record<string, TileCode> = {};
+  if (!tiles || typeof tiles !== 'object') return clean;
   let count = 0;
   for (const [key, val] of Object.entries(tiles)) {
     if (count >= MAX_TILES_PER_LEVEL) break;
@@ -117,59 +107,249 @@ export function generateLevelId(): string {
   return `lvl_${Date.now().toString(36)}_${suffix}`;
 }
 
-export async function ensureUserAccount(user: User): Promise<PlayerProfile> {
-  const uid = user.uid;
-  const publicPath = `publicProfiles/${uid}`;
-  const privatePath = `users/${uid}`;
+function sanitizeLevelId(raw: string | undefined): string {
+  const cleaned = (raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 72);
+  return cleaned.length >= 4 ? cleaned : generateLevelId();
+}
 
+export function readCachedProfile(uid: string): PlayerProfile | null {
   try {
-    const existingPublic = await getDoc(doc(db, 'publicProfiles', uid));
-    if (existingPublic.exists()) {
-      const data = existingPublic.data();
-      return {
-        uid,
-        username: sanitizeUsername(typeof data.username === 'string' ? data.username : user.displayName),
-        avatarColor: sanitizeColor(typeof data.avatarColor === 'string' ? data.avatarColor : undefined),
-        levelsCreated: typeof data.levelsCreated === 'number' ? data.levelsCreated : 0,
-      };
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, publicPath);
+    const raw = window.localStorage.getItem(`${PROFILE_CACHE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PlayerProfile>;
+    if (!parsed || parsed.uid !== uid) return null;
+    return {
+      uid,
+      username: sanitizeUsername(typeof parsed.username === 'string' ? parsed.username : undefined),
+      avatarColor: sanitizeColor(typeof parsed.avatarColor === 'string' ? parsed.avatarColor : undefined),
+      levelsCreated: typeof parsed.levelsCreated === 'number' ? parsed.levelsCreated : 0,
+    };
+  } catch {
+    return null;
   }
+}
 
+export function writeCachedProfile(profile: PlayerProfile): void {
+  try {
+    window.localStorage.setItem(`${PROFILE_CACHE_PREFIX}${profile.uid}`, JSON.stringify(profile));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function buildFallbackProfileFromUser(user: User): PlayerProfile {
+  const cached = readCachedProfile(user.id);
+  if (cached) return cached;
+  const uid = user.id;
   const defaultColor = AVATAR_COLORS[Math.abs(uid.charCodeAt(0) + uid.length) % AVATAR_COLORS.length];
-  const username = sanitizeUsername(user.displayName || user.email?.split('@')[0]);
-  const email = (user.email || 'player@graviterra.app').slice(0, 254);
-
-  try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'users', uid), {
-      uid,
-      email,
-      username,
-      avatarColor: defaultColor,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'publicProfiles', uid), {
-      uid,
-      username,
-      avatarColor: defaultColor,
-      levelsCreated: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, privatePath);
-  }
-
+  const metaName =
+    typeof user.user_metadata?.username === 'string'
+      ? user.user_metadata.username
+      : typeof user.user_metadata?.full_name === 'string'
+      ? user.user_metadata.full_name
+      : undefined;
+  const username = sanitizeUsername(metaName || user.email?.split('@')[0]);
   return {
     uid,
     username,
     avatarColor: defaultColor,
     levelsCreated: 0,
   };
+}
+
+function serializeLevelForCache(lvl: LevelRecord): LevelRecord {
+  const { createdAt: _c, updatedAt: _u, ...rest } = lvl;
+  return { ...rest };
+}
+
+export function readCachedPublicLevels(): LevelRecord[] {
+  try {
+    const raw = window.localStorage.getItem(PUBLIC_LEVELS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as LevelRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeCachedPublicLevels(levels: LevelRecord[]): void {
+  try {
+    window.localStorage.setItem(
+      PUBLIC_LEVELS_CACHE_KEY,
+      JSON.stringify(levels.slice(0, 16).map(serializeLevelForCache))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readCachedMyLevels(uid: string): LevelRecord[] {
+  try {
+    const raw = window.localStorage.getItem(`${MY_LEVELS_CACHE_PREFIX}${uid}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as LevelRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeCachedMyLevels(uid: string, levels: LevelRecord[]): void {
+  try {
+    window.localStorage.setItem(
+      `${MY_LEVELS_CACHE_PREFIX}${uid}`,
+      JSON.stringify(levels.slice(0, 16).map(serializeLevelForCache))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readLocalOfflineLevels(uid: string): LevelRecord[] {
+  try {
+    const raw = window.localStorage.getItem(`${LOCAL_LEVELS_PREFIX}${uid}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as LevelRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalOfflineLevel(uid: string, level: LevelRecord): void {
+  try {
+    const existing = readLocalOfflineLevels(uid).filter((l) => l.id !== level.id);
+    const next = [serializeLevelForCache(level), ...existing].slice(0, 12);
+    window.localStorage.setItem(`${LOCAL_LEVELS_PREFIX}${uid}`, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function deleteLocalOfflineLevel(uid: string, levelId: string): void {
+  try {
+    const next = readLocalOfflineLevels(uid).filter((l) => l.id !== levelId);
+    window.localStorage.setItem(`${LOCAL_LEVELS_PREFIX}${uid}`, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function saveLocalLevelDraft(
+  levelId: string,
+  tiles: Record<string, TileCode>,
+  bgTiles: Record<string, BgTileCode>,
+  width: number
+): void {
+  try {
+    window.localStorage.setItem(
+      `${LOCAL_DRAFT_PREFIX}${levelId}`,
+      JSON.stringify({ tiles, bgTiles, width, savedAt: Date.now() })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearLocalLevelDraft(levelId: string): void {
+  try {
+    window.localStorage.removeItem(`${LOCAL_DRAFT_PREFIX}${levelId}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+interface SupabaseLevelRow {
+  id: string;
+  title: string;
+  theme: string;
+  width: number;
+  height: number;
+  owner_id: string;
+  owner_name: string;
+  is_public: boolean;
+  allow_collab: boolean;
+  require_all_coins: boolean;
+  time_limit_sec: number | null;
+  tiles: Record<string, TileCode> | null;
+  bg_tiles: Record<string, BgTileCode> | null;
+  play_count: number;
+  best_time_ms: number | null;
+  best_time_player_id: string | null;
+  best_time_player_name: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+function rowToLevel(row: SupabaseLevelRow): LevelRecord {
+  const width = sanitizeLevelWidth(row.width);
+  const cleanTiles = sanitizeTilesMap(row.tiles ?? {}, width);
+  const cleanBgTiles = sanitizeBgTilesMap(row.bg_tiles ?? {}, width, cleanTiles);
+  return {
+    id: row.id,
+    title: typeof row.title === 'string' ? row.title : 'Untitled Course',
+    theme: sanitizeTheme(typeof row.theme === 'string' ? row.theme : 'meadow'),
+    width,
+    height: typeof row.height === 'number' ? row.height : LEVEL_HEIGHT,
+    ownerId: typeof row.owner_id === 'string' ? row.owner_id : '',
+    ownerName: typeof row.owner_name === 'string' ? row.owner_name : 'Creator',
+    isPublic: Boolean(row.is_public),
+    allowCollab: Boolean(row.allow_collab),
+    requireAllCoins: Boolean(row.require_all_coins),
+    timeLimitSec: sanitizeTimeLimitSec(row.time_limit_sec),
+    tiles: cleanTiles,
+    bgTiles: cleanBgTiles,
+    playCount: typeof row.play_count === 'number' ? row.play_count : 0,
+    bestTimeMs:
+      typeof row.best_time_ms === 'number' && Number.isFinite(row.best_time_ms)
+        ? row.best_time_ms
+        : null,
+    bestTimePlayerId: typeof row.best_time_player_id === 'string' ? row.best_time_player_id : null,
+    bestTimePlayerName:
+      typeof row.best_time_player_name === 'string' ? row.best_time_player_name : null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function ensureUserAccount(user: User): Promise<PlayerProfile> {
+  const uid = user.id;
+  const { data: existing, error: selectErr } = await supabase
+    .from('profiles')
+    .select('id, username, avatar_color, levels_created')
+    .eq('id', uid)
+    .maybeSingle();
+
+  if (selectErr) {
+    throw selectErr;
+  }
+
+  if (existing) {
+    const profile: PlayerProfile = {
+      uid,
+      username: sanitizeUsername(existing.username),
+      avatarColor: sanitizeColor(existing.avatar_color),
+      levelsCreated: typeof existing.levels_created === 'number' ? existing.levels_created : 0,
+    };
+    writeCachedProfile(profile);
+    return profile;
+  }
+
+  const fallback = buildFallbackProfileFromUser(user);
+  const { error: insertErr } = await supabase.from('profiles').insert({
+    id: uid,
+    username: fallback.username,
+    avatar_color: fallback.avatarColor,
+    levels_created: 0,
+  });
+
+  if (insertErr && insertErr.code !== '23505') {
+    throw insertErr;
+  }
+
+  writeCachedProfile(fallback);
+  return fallback;
 }
 
 export async function updatePlayerProfile(
@@ -179,105 +359,78 @@ export async function updatePlayerProfile(
 ): Promise<{ username: string; avatarColor: string }> {
   const cleanName = sanitizeUsername(username);
   const cleanColor = sanitizeColor(avatarColor);
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'users', uid), {
+  const { error } = await supabase
+    .from('profiles')
+    .update({
       username: cleanName,
-      avatarColor: cleanColor,
-      updatedAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'publicProfiles', uid), {
-      username: cleanName,
-      avatarColor: cleanColor,
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-    return { username: cleanName, avatarColor: cleanColor };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `publicProfiles/${uid}`);
-  }
-}
+      avatar_color: cleanColor,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', uid);
 
-function docToLevel(id: string, data: Record<string, unknown>): LevelRecord {
-  const rawTiles =
-    data.tiles && typeof data.tiles === 'object' ? (data.tiles as Record<string, TileCode>) : {};
-  const rawBgTiles =
-    data.bgTiles && typeof data.bgTiles === 'object'
-      ? (data.bgTiles as Record<string, BgTileCode>)
-      : {};
-  const width = sanitizeLevelWidth(data.width);
-  const cleanTiles = sanitizeTilesMap(rawTiles, width);
-  const cleanBgTiles = sanitizeBgTilesMap(rawBgTiles, width, cleanTiles);
-  return {
-    id,
-    title: typeof data.title === 'string' ? data.title : 'Untitled Course',
-    theme: sanitizeTheme(typeof data.theme === 'string' ? data.theme : 'meadow'),
-    width,
-    height: typeof data.height === 'number' ? data.height : LEVEL_HEIGHT,
-    ownerId: typeof data.ownerId === 'string' ? data.ownerId : '',
-    ownerName: typeof data.ownerName === 'string' ? data.ownerName : 'Creator',
-    isPublic: Boolean(data.isPublic),
-    allowCollab: Boolean(data.allowCollab),
-    requireAllCoins: Boolean(data.requireAllCoins),
-    timeLimitSec: sanitizeTimeLimitSec(data.timeLimitSec),
-    tiles: cleanTiles,
-    bgTiles: cleanBgTiles,
-    playCount: typeof data.playCount === 'number' ? data.playCount : 0,
-    bestTimeMs:
-      typeof data.bestTimeMs === 'number' && Number.isFinite(data.bestTimeMs)
-        ? data.bestTimeMs
-        : null,
-    bestTimePlayerId: typeof data.bestTimePlayerId === 'string' ? data.bestTimePlayerId : null,
-    bestTimePlayerName:
-      typeof data.bestTimePlayerName === 'string' ? data.bestTimePlayerName : null,
-    createdAt: data.createdAt,
-    updatedAt: data.updatedAt,
-  };
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Failed to update profile.'));
+  }
+
+  const existingCache = readCachedProfile(uid);
+  writeCachedProfile({
+    uid,
+    username: cleanName,
+    avatarColor: cleanColor,
+    levelsCreated: existingCache?.levelsCreated ?? 0,
+  });
+
+  return { username: cleanName, avatarColor: cleanColor };
 }
 
 export async function fetchPublicLevels(): Promise<LevelRecord[]> {
-  const path = 'levels';
-  try {
-    const q = query(
-      collection(db, path),
-      where('isPublic', '==', true),
-      orderBy('updatedAt', 'desc'),
-      limit(36)
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => docToLevel(d.id, d.data()));
-  } catch (error) {
-    // Fallback without orderBy in case composite index is still warming up
-    try {
-      const q = query(collection(db, path), where('isPublic', '==', true), limit(36));
-      const snap = await getDocs(q);
-      return snap.docs.map((d) => docToLevel(d.id, d.data()));
-    } catch (innerError) {
-      handleFirestoreError(innerError, OperationType.LIST, path);
-    }
+  const { data, error } = await supabase
+    .from('levels')
+    .select('*')
+    .eq('is_public', true)
+    .order('updated_at', { ascending: false })
+    .limit(36);
+
+  if (error) {
+    throw error;
   }
+
+  const levels = ((data ?? []) as SupabaseLevelRow[]).map(rowToLevel);
+  writeCachedPublicLevels(levels);
+  return levels;
 }
 
 export async function fetchMyLevels(uid: string): Promise<LevelRecord[]> {
-  const path = 'levels';
-  try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), limit(36));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => docToLevel(d.id, d.data()));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+  const { data, error } = await supabase
+    .from('levels')
+    .select('*')
+    .eq('owner_id', uid)
+    .order('updated_at', { ascending: false })
+    .limit(36);
+
+  if (error) {
+    throw error;
   }
+
+  const levels = ((data ?? []) as SupabaseLevelRow[]).map(rowToLevel);
+  writeCachedMyLevels(uid, levels);
+  return levels;
 }
 
 export async function getLevelById(levelId: string): Promise<LevelRecord | null> {
-  const path = `levels/${levelId}`;
-  try {
-    const snap = await getDoc(doc(db, 'levels', levelId));
-    if (!snap.exists()) return null;
-    return docToLevel(snap.id, snap.data());
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+  const cleaned = levelId.trim();
+  if (!cleaned) return null;
+  const { data, error } = await supabase
+    .from('levels')
+    .select('*')
+    .eq('id', cleaned)
+    .maybeSingle();
+
+  if (error) {
+    throw error;
   }
+
+  return data ? rowToLevel(data as SupabaseLevelRow) : null;
 }
 
 export async function createNewLevel(params: {
@@ -301,58 +454,114 @@ export async function createNewLevel(params: {
   const requireAllCoins = Boolean(params.requireAllCoins);
   const timeLimitSec = sanitizeTimeLimitSec(params.timeLimitSec);
 
-  const levelPayload = {
-    id,
-    title: cleanTitle,
-    theme: cleanTheme,
-    width: cleanWidth,
-    height: LEVEL_HEIGHT,
-    ownerId: params.owner.uid,
-    ownerName: sanitizeUsername(params.owner.username),
-    isPublic: params.isPublic,
-    allowCollab: params.allowCollab,
-    requireAllCoins,
-    timeLimitSec,
-    tiles: cleanTiles,
-    bgTiles: cleanBgTiles,
-    playCount: 0,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
+  const { data, error } = await supabase
+    .from('levels')
+    .insert({
+      id,
+      title: cleanTitle,
+      theme: cleanTheme,
+      width: cleanWidth,
+      height: LEVEL_HEIGHT,
+      owner_id: params.owner.uid,
+      owner_name: sanitizeUsername(params.owner.username),
+      is_public: params.isPublic,
+      allow_collab: params.allowCollab,
+      require_all_coins: requireAllCoins,
+      time_limit_sec: timeLimitSec,
+      tiles: cleanTiles,
+      bg_tiles: cleanBgTiles,
+      play_count: 0,
+    })
+    .select('*')
+    .single();
 
-  try {
-    await setDoc(doc(db, 'levels', id), levelPayload);
-    try {
-      await updateDoc(doc(db, 'publicProfiles', params.owner.uid), {
-        levelsCreated: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      // Non-fatal counter update
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `levels/${id}`);
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Could not create level.'));
   }
 
-  return {
-    id,
-    title: cleanTitle,
-    theme: cleanTheme,
-    width: cleanWidth,
-    height: LEVEL_HEIGHT,
-    ownerId: params.owner.uid,
-    ownerName: sanitizeUsername(params.owner.username),
-    isPublic: params.isPublic,
-    allowCollab: params.allowCollab,
-    requireAllCoins,
-    timeLimitSec,
-    tiles: cleanTiles,
-    bgTiles: cleanBgTiles,
-    playCount: 0,
-    bestTimeMs: null,
-    bestTimePlayerId: null,
-    bestTimePlayerName: null,
-  };
+  // Best-effort profile counter bump
+  void supabase
+    .from('profiles')
+    .update({
+      levels_created: params.owner.levelsCreated + 1,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', params.owner.uid);
+
+  return rowToLevel(data as SupabaseLevelRow);
+}
+
+export async function importLevelsToSupabase(
+  owner: PlayerProfile,
+  levels: LevelRecord[]
+): Promise<{ imported: number; skipped: number; failed: number }> {
+  let imported = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const raw of levels) {
+    try {
+      const id = sanitizeLevelId(
+        raw.id && !raw.id.startsWith('local_starter_') ? raw.id : generateLevelId()
+      );
+      const cleanWidth = sanitizeLevelWidth(raw.width);
+      const cleanTiles = sanitizeTilesMap(raw.tiles, cleanWidth);
+      const cleanBgTiles = sanitizeBgTilesMap(raw.bgTiles, cleanWidth, cleanTiles);
+      const bestMs =
+        typeof raw.bestTimeMs === 'number' && Number.isFinite(raw.bestTimeMs)
+          ? Math.max(100, Math.min(36000000, Math.round(raw.bestTimeMs)))
+          : null;
+
+      // Check if level already exists so re-running import is safely idempotent
+      const { data: existing } = await supabase
+        .from('levels')
+        .select('id, owner_id')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (existing) {
+        if (existing.owner_id === owner.uid) {
+          skipped += 1;
+          continue;
+        }
+        // Someone else owns this exact ID -> assign a fresh ID so we never collide
+      }
+
+      const finalId = existing ? generateLevelId() : id;
+      const { error } = await supabase.from('levels').insert({
+        id: finalId,
+        title: sanitizeTitle(raw.title),
+        theme: sanitizeTheme(raw.theme),
+        width: cleanWidth,
+        height: LEVEL_HEIGHT,
+        owner_id: owner.uid,
+        owner_name: sanitizeUsername(owner.username),
+        is_public: Boolean(raw.isPublic),
+        allow_collab: Boolean(raw.allowCollab),
+        require_all_coins: Boolean(raw.requireAllCoins),
+        time_limit_sec: sanitizeTimeLimitSec(raw.timeLimitSec),
+        tiles: cleanTiles,
+        bg_tiles: cleanBgTiles,
+        play_count: typeof raw.playCount === 'number' && raw.playCount >= 0 ? Math.round(raw.playCount) : 0,
+        best_time_ms: bestMs,
+        best_time_player_id: null,
+        best_time_player_name:
+          bestMs !== null && typeof raw.bestTimePlayerName === 'string'
+            ? sanitizeUsername(raw.bestTimePlayerName)
+            : null,
+      });
+
+      if (error) {
+        failed += 1;
+      } else {
+        imported += 1;
+      }
+    } catch {
+      failed += 1;
+    }
+  }
+
+  return { imported, skipped, failed };
 }
 
 export async function saveLevelTiles(
@@ -361,21 +570,24 @@ export async function saveLevelTiles(
   bgTiles: Record<string, BgTileCode> = {},
   maxWidth = MAX_LEVEL_WIDTH
 ): Promise<void> {
-  const path = `levels/${levelId}`;
   const cleanWidth = sanitizeLevelWidth(maxWidth);
   const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
   const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
-  try {
-    await updateDoc(doc(db, 'levels', levelId), {
+
+  const { error } = await supabase
+    .from('levels')
+    .update({
       tiles: cleanTiles,
-      bgTiles: cleanBgTiles,
-      bestTimeMs: null,
-      bestTimePlayerId: null,
-      bestTimePlayerName: null,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+      bg_tiles: cleanBgTiles,
+      best_time_ms: null,
+      best_time_player_id: null,
+      best_time_player_name: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', levelId);
+
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Could not save level tiles.'));
   }
 }
 
@@ -393,33 +605,33 @@ export async function updateLevelSettings(
     bgTiles?: Record<string, BgTileCode>;
   }
 ): Promise<void> {
-  const path = `levels/${levelId}`;
   const cleanWidth = sanitizeLevelWidth(updates.width);
   const payload: Record<string, unknown> = {
     title: sanitizeTitle(updates.title),
     theme: sanitizeTheme(updates.theme),
     width: cleanWidth,
-    isPublic: updates.isPublic,
-    allowCollab: updates.allowCollab,
-    requireAllCoins: Boolean(updates.requireAllCoins),
-    timeLimitSec: sanitizeTimeLimitSec(updates.timeLimitSec),
-    bestTimeMs: null,
-    bestTimePlayerId: null,
-    bestTimePlayerName: null,
-    updatedAt: serverTimestamp(),
+    is_public: updates.isPublic,
+    allow_collab: updates.allowCollab,
+    require_all_coins: Boolean(updates.requireAllCoins),
+    time_limit_sec: sanitizeTimeLimitSec(updates.timeLimitSec),
+    best_time_ms: null,
+    best_time_player_id: null,
+    best_time_player_name: null,
+    updated_at: new Date().toISOString(),
   };
+
   let cleanedFg: Record<string, TileCode> | undefined;
   if (updates.tiles) {
     cleanedFg = sanitizeTilesMap(updates.tiles, cleanWidth);
     payload.tiles = cleanedFg;
   }
   if (updates.bgTiles) {
-    payload.bgTiles = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedFg);
+    payload.bg_tiles = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedFg);
   }
-  try {
-    await updateDoc(doc(db, 'levels', levelId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+
+  const { error } = await supabase.from('levels').update(payload).eq('id', levelId);
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Could not update level settings.'));
   }
 }
 
@@ -429,104 +641,80 @@ export async function updateLevelWidth(
   tiles: Record<string, TileCode>,
   bgTiles: Record<string, BgTileCode> = {}
 ): Promise<{ tiles: Record<string, TileCode>; bgTiles: Record<string, BgTileCode> }> {
-  const path = `levels/${levelId}`;
   const cleanWidth = sanitizeLevelWidth(width);
   const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
   const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
-  try {
-    await updateDoc(doc(db, 'levels', levelId), {
+
+  const { error } = await supabase
+    .from('levels')
+    .update({
       width: cleanWidth,
       tiles: cleanTiles,
-      bgTiles: cleanBgTiles,
-      bestTimeMs: null,
-      bestTimePlayerId: null,
-      bestTimePlayerName: null,
-      updatedAt: serverTimestamp(),
-    });
-    return { tiles: cleanTiles, bgTiles: cleanBgTiles };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+      bg_tiles: cleanBgTiles,
+      best_time_ms: null,
+      best_time_player_id: null,
+      best_time_player_name: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', levelId);
+
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Could not resize level length.'));
   }
+
+  return { tiles: cleanTiles, bgTiles: cleanBgTiles };
 }
 
 export async function setLevelAllowCollab(
   levelId: string,
   allowCollab: boolean
 ): Promise<void> {
-  const path = `levels/${levelId}`;
-  try {
-    await updateDoc(doc(db, 'levels', levelId), {
-      allowCollab: Boolean(allowCollab),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  const { error } = await supabase
+    .from('levels')
+    .update({
+      allow_collab: Boolean(allowCollab),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', levelId);
+
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Could not update editing permission.'));
   }
 }
 
 export async function submitFastestClear(
   levelId: string,
   clearTimeMs: number,
-  profile: PlayerProfile
+  _profile: PlayerProfile
 ): Promise<{ isNewRecord: boolean; bestTimeMs: number; bestTimePlayerName: string } | null> {
   const clampedMs = Math.max(100, Math.min(36000000, Math.round(clearTimeMs)));
-  const cleanName = sanitizeUsername(profile.username);
-  const levelRef = doc(db, 'levels', levelId);
-
   try {
-    return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(levelRef);
-      if (!snap.exists()) return null;
-      const data = snap.data();
-      const existingBest =
-        typeof data.bestTimeMs === 'number' && Number.isFinite(data.bestTimeMs)
-          ? data.bestTimeMs
-          : null;
-
-      if (existingBest === null || clampedMs < existingBest) {
-        tx.update(levelRef, {
-          bestTimeMs: clampedMs,
-          bestTimePlayerId: profile.uid,
-          bestTimePlayerName: cleanName,
-          updatedAt: serverTimestamp(),
-        });
-        return {
-          isNewRecord: true,
-          bestTimeMs: clampedMs,
-          bestTimePlayerName: cleanName,
-        };
-      }
-
-      return {
-        isNewRecord: false,
-        bestTimeMs: existingBest,
-        bestTimePlayerName:
-          typeof data.bestTimePlayerName === 'string' ? data.bestTimePlayerName : 'Explorer',
-      };
+    const { data, error } = await supabase.rpc('submit_fastest_clear', {
+      p_level_id: levelId,
+      p_clear_time_ms: clampedMs,
     });
+    if (error || !Array.isArray(data) || data.length === 0) return null;
+    const row = data[0] as {
+      is_new_record?: boolean;
+      best_time_ms?: number;
+      best_time_player_name?: string;
+    };
+    if (typeof row.best_time_ms !== 'number') return null;
+    return {
+      isNewRecord: Boolean(row.is_new_record),
+      bestTimeMs: row.best_time_ms,
+      bestTimePlayerName:
+        typeof row.best_time_player_name === 'string' ? row.best_time_player_name : 'Explorer',
+    };
   } catch {
     return null;
   }
 }
 
-export async function incrementLevelPlays(levelId: string): Promise<void> {
-  const path = `levels/${levelId}`;
-  try {
-    await updateDoc(doc(db, 'levels', levelId), {
-      playCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
-  } catch {
-    // Play count increment is best-effort
-  }
-}
-
 export async function deleteLevelById(levelId: string): Promise<void> {
-  const path = `levels/${levelId}`;
-  try {
-    await deleteDoc(doc(db, 'levels', levelId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+  const { error } = await supabase.from('levels').delete().eq('id', levelId);
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Failed to delete level.'));
   }
 }
 
@@ -535,188 +723,29 @@ export function subscribeToLevelDocument(
   onLevel: (level: LevelRecord) => void,
   onError?: (err: unknown) => void
 ): () => void {
-  const path = `levels/${levelId}`;
-  return onSnapshot(
-    doc(db, 'levels', levelId),
-    (snap) => {
-      if (snap.exists()) {
-        onLevel(docToLevel(snap.id, snap.data()));
-      }
-    },
-    (error) => {
-      if (onError) onError(error);
-      else handleFirestoreError(error, OperationType.GET, path);
-    }
-  );
-}
-
-/**
- * Fallback real-time presence used ONLY when WebSocket server is unavailable (e.g. static Vercel deploy).
- */
-export interface FallbackPresenceState {
-  mode: PlayMode;
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  gravX: number;
-  gravY: number;
-  facing: number;
-  animState: 'idle' | 'run' | 'jump' | 'fall';
-  cursorTileX: number | null;
-  cursorTileY: number | null;
-}
-
-const VALID_ANIM_STATES = new Set<FallbackPresenceState['animState']>([
-  'idle',
-  'run',
-  'jump',
-  'fall',
-]);
-
-function clampNum(val: number, min: number, max: number): number {
-  if (!Number.isFinite(val)) return 0;
-  return Math.max(min, Math.min(max, val));
-}
-
-export async function upsertFallbackPresence(
-  levelId: string,
-  profile: PlayerProfile,
-  state: FallbackPresenceState
-): Promise<void> {
-  const gravX = state.gravX === -1 || state.gravX === 1 ? state.gravX : 0;
-  const gravY = gravX === 0 ? (state.gravY === -1 ? -1 : 1) : 0;
-  const cursorTileX =
-    typeof state.cursorTileX === 'number' &&
-    Number.isFinite(state.cursorTileX) &&
-    state.cursorTileX >= 0 &&
-    state.cursorTileX < MAX_LEVEL_WIDTH
-      ? Math.floor(state.cursorTileX)
-      : null;
-  const cursorTileY =
-    typeof state.cursorTileY === 'number' &&
-    Number.isFinite(state.cursorTileY) &&
-    state.cursorTileY >= 0 &&
-    state.cursorTileY < LEVEL_HEIGHT
-      ? Math.floor(state.cursorTileY)
-      : null;
-
-  try {
-    await setDoc(doc(db, 'levels', levelId, 'presence', profile.uid), {
-      uid: profile.uid,
-      username: sanitizeUsername(profile.username),
-      avatarColor: sanitizeColor(profile.avatarColor),
-      mode: state.mode === 'play' ? 'play' : 'build',
-      x: Math.round(clampNum(state.x, -400, 9000)),
-      y: Math.round(clampNum(state.y, -400, 2400)),
-      vx: Math.round(clampNum(state.vx, -1600, 1600)),
-      vy: Math.round(clampNum(state.vy, -1600, 1600)),
-      gravX,
-      gravY,
-      facing: state.facing === -1 ? -1 : 1,
-      animState: VALID_ANIM_STATES.has(state.animState) ? state.animState : 'idle',
-      cursorTileX,
-      cursorTileY,
-      updatedAt: serverTimestamp(),
-    });
-  } catch {
-    // Non-fatal fallback presence write
-  }
-}
-
-export async function removeFallbackPresence(levelId: string, uid: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, 'levels', levelId, 'presence', uid));
-  } catch {
-    // Ignore cleanup failures on unload
-  }
-}
-
-export function subscribeToFallbackPresence(
-  levelId: string,
-  selfUid: string,
-  onPlayers: (players: RemotePlayer[]) => void
-): () => void {
-  const colPath = `levels/${levelId}/presence`;
-  const q = query(collection(db, 'levels', levelId, 'presence'), limit(24));
-  const peerSigCache = new Map<string, { sig: string; receivedAt: number }>();
-
-  return onSnapshot(
-    q,
-    (snap) => {
-      const now = Date.now();
-      const peers: RemotePlayer[] = [];
-      const activeIds = new Set<string>();
-
-      for (const d of snap.docs) {
-        if (d.id === selfUid) continue;
-        const data = d.data();
-        const tsMs =
-          data.updatedAt && typeof data.updatedAt.toMillis === 'function'
-            ? data.updatedAt.toMillis()
-            : now;
-        if (now - tsMs > 25000) continue;
-
-        activeIds.add(d.id);
-        const x = typeof data.x === 'number' ? data.x : 160;
-        const y = typeof data.y === 'number' ? data.y : 640;
-        const vx = typeof data.vx === 'number' ? data.vx : 0;
-        const vy = typeof data.vy === 'number' ? data.vy : 0;
-        const gravX = data.gravX === -1 || data.gravX === 1 ? data.gravX : 0;
-        const gravY = gravX === 0 ? (data.gravY === -1 ? -1 : 1) : 0;
-        const facing = data.facing === -1 ? -1 : 1;
-        const animState = VALID_ANIM_STATES.has(data.animState)
-          ? (data.animState as RemotePlayer['animState'])
-          : 'idle';
-        const cursorTileX =
-          typeof data.cursorTileX === 'number' &&
-          data.cursorTileX >= 0 &&
-          data.cursorTileX < MAX_LEVEL_WIDTH
-            ? Math.floor(data.cursorTileX)
-            : null;
-        const cursorTileY =
-          typeof data.cursorTileY === 'number' && data.cursorTileY >= 0 && data.cursorTileY < LEVEL_HEIGHT
-            ? Math.floor(data.cursorTileY)
-            : null;
-
-        const sig = `${x}|${y}|${vx}|${vy}|${gravX}|${gravY}|${facing}|${animState}|${cursorTileX}|${cursorTileY}|${tsMs}`;
-        const prev = peerSigCache.get(d.id);
-        let receivedAt = now;
-        if (prev && prev.sig === sig) {
-          receivedAt = prev.receivedAt;
-        } else {
-          peerSigCache.set(d.id, { sig, receivedAt: now });
+  const channel = supabase
+    .channel(`level_meta_${levelId}_${Math.random().toString(36).slice(2, 7)}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'levels',
+        filter: `id=eq.${levelId}`,
+      },
+      (payload) => {
+        if (payload.new && typeof payload.new === 'object') {
+          onLevel(rowToLevel(payload.new as SupabaseLevelRow));
         }
-
-        peers.push({
-          uid: d.id,
-          username: typeof data.username === 'string' ? data.username : 'Player',
-          avatarColor: sanitizeColor(typeof data.avatarColor === 'string' ? data.avatarColor : undefined),
-          mode: data.mode === 'play' ? 'play' : 'build',
-          x,
-          y,
-          vx,
-          vy,
-          gravX,
-          gravY,
-          facing,
-          grounded: animState === 'idle' || animState === 'run',
-          animState,
-          cursorTileX,
-          cursorTileY,
-          selectedTile: 'g',
-          lastSeen: receivedAt,
-        });
       }
-
-      for (const cachedId of peerSigCache.keys()) {
-        if (!activeIds.has(cachedId)) peerSigCache.delete(cachedId);
+    )
+    .subscribe((status, err) => {
+      if (status === 'CHANNEL_ERROR' && err && onError) {
+        onError(err);
       }
+    });
 
-      onPlayers(peers);
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, colPath);
-    }
-  );
+  return () => {
+    void supabase.removeChannel(channel);
+  };
 }

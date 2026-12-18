@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { signOut } from 'firebase/auth';
 import {
   AVATAR_COLORS,
+  LEVEL_HEIGHT,
   LEVEL_WIDTH,
   LevelRecord,
   LevelTheme,
@@ -11,25 +11,47 @@ import {
   formatClearTime,
 } from '../types/game';
 import { LEVEL_TEMPLATES } from '../data/starterLevels';
-import { auth } from '../lib/firebase';
+import {
+  formatSupabaseError,
+  isMissingSchemaError,
+  supabase,
+  SUPABASE_SETUP_SQL,
+} from '../lib/supabase';
 import {
   createNewLevel,
   deleteLevelById,
+  deleteLocalOfflineLevel,
   fetchMyLevels,
   fetchPublicLevels,
   getLevelById,
+  importLevelsToSupabase,
+  isLocalOnlyLevelId,
+  readCachedMyLevels,
+  readCachedPublicLevels,
+  readLocalOfflineLevels,
   sanitizeLevelWidth,
   sanitizeTimeLimitSec,
+  sanitizeTitle,
+  saveLocalOfflineLevel,
   setLevelAllowCollab,
   updatePlayerProfile,
 } from '../lib/levelService';
+import {
+  collectBrowserCachedLevels,
+  fetchLevelsFromFirebase,
+} from '../lib/firebaseImporter';
 import { PerfMode } from '../lib/preferences';
 import { GraviterraLogo } from './GraviterraLogo';
 import { LevelThumbnail } from './LevelThumbnail';
 import {
+  AlertTriangle,
   Check,
   Coins,
+  Copy,
   Cpu,
+  Download,
+  ExternalLink,
+  HardDrive,
   Loader2,
   Lock,
   LogOut,
@@ -49,6 +71,8 @@ import {
 interface LobbyScreenProps {
   profile: PlayerProfile;
   perfMode: PerfMode;
+  needsSchemaSetup: boolean;
+  onNeedsSchemaSetupChange: (val: boolean) => void;
   onChangePerfMode: (mode: PerfMode) => void;
   onProfileUpdate: (next: PlayerProfile) => void;
   onOpenLevel: (level: LevelRecord, startInPlayMode: boolean) => void;
@@ -72,6 +96,8 @@ const LEVEL_LENGTH_OPTIONS: Array<{ width: number; label: string }> = [
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   profile,
   perfMode,
+  needsSchemaSetup,
+  onNeedsSchemaSetupChange,
   onChangePerfMode,
   onProfileUpdate,
   onOpenLevel,
@@ -79,10 +105,12 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [activeTab, setActiveTab] = useState<'server' | 'mine'>('server');
   const [publicLevels, setPublicLevels] = useState<LevelRecord[]>([]);
   const [myLevels, setMyLevels] = useState<LevelRecord[]>([]);
+  const [loadedMineOnce, setLoadedMineOnce] = useState(false);
   const [roomCounts, setRoomCounts] = useState<Record<string, number>>({});
   const [totalOnline, setTotalOnline] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [copiedSql, setCopiedSql] = useState(false);
 
   // Join by level ID
   const [joinCode, setJoinCode] = useState('');
@@ -107,63 +135,253 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [editColor, setEditColor] = useState(profile.avatarColor);
   const [savingProfile, setSavingProfile] = useState(false);
 
+  // Firebase importer modal state
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [includePublicFirebase, setIncludePublicFirebase] = useState(true);
+  const [importingCloud, setImportingCloud] = useState(false);
+  const [importingCache, setImportingCache] = useState(false);
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [togglingCollabId, setTogglingCollabId] = useState<string | null>(null);
 
-  const loadLevels = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [pub, mine] = await Promise.all([
-        fetchPublicLevels(),
-        fetchMyLevels(profile.uid),
-      ]);
-      setPublicLevels(pub);
-      setMyLevels(mine);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load levels.');
-    } finally {
-      setLoading(false);
-    }
+  const buildStarterOfflineLevels = useCallback((): LevelRecord[] => {
+    return LEVEL_TEMPLATES.map((tpl) => ({
+      id: `local_starter_${tpl.id}`,
+      title: `${tpl.name} (Offline Starter)`,
+      theme: tpl.theme,
+      width: LEVEL_WIDTH,
+      height: LEVEL_HEIGHT,
+      ownerId: profile.uid,
+      ownerName: profile.username,
+      isPublic: false,
+      allowCollab: false,
+      requireAllCoins: false,
+      timeLimitSec: null,
+      tiles: tpl.createTiles(),
+      bgTiles: {},
+      playCount: 0,
+      bestTimeMs: null,
+      bestTimePlayerId: null,
+      bestTimePlayerName: null,
+    }));
+  }, [profile.uid, profile.username]);
 
-    // Fetch live WebSocket server population (gracefully skipped on static Vercel deploy)
-    try {
-      const res = await fetch('/api/rooms');
-      if (res.ok) {
-        const json = (await res.json()) as {
-          rooms?: Record<string, number>;
-          totalOnline?: number;
-        };
-        if (json.rooms) setRoomCounts(json.rooms);
-        if (typeof json.totalOnline === 'number') setTotalOnline(json.totalOnline);
+  const applyOfflineFallback = useCallback(() => {
+    const cachedPub = readCachedPublicLevels();
+    const localOwn = readLocalOfflineLevels(profile.uid);
+    const cachedMine = readCachedMyLevels(profile.uid);
+    setPublicLevels(cachedPub.length > 0 ? cachedPub : buildStarterOfflineLevels());
+    const mergedMine = [...localOwn, ...cachedMine.filter((c) => !localOwn.some((l) => l.id === c.id))];
+    setMyLevels(mergedMine);
+    setLoadedMineOnce(true);
+  }, [buildStarterOfflineLevels, profile.uid]);
+
+  const needsSchemaRef = React.useRef(needsSchemaSetup);
+  needsSchemaRef.current = needsSchemaSetup;
+
+  const loadTabLevels = useCallback(
+    async (tab: 'server' | 'mine', forceRetry = false) => {
+      setLoading(true);
+      setError(null);
+
+      if (needsSchemaRef.current && !forceRetry) {
+        applyOfflineFallback();
+        setLoading(false);
+        return;
       }
-    } catch {
-      // Running in static serverless mode
-    }
-  }, [profile.uid]);
+
+      try {
+        const localOwn = readLocalOfflineLevels(profile.uid);
+        if (tab === 'server') {
+          const pub = await fetchPublicLevels();
+          setPublicLevels(pub);
+        } else {
+          const mine = await fetchMyLevels(profile.uid);
+          setMyLevels([...localOwn, ...mine]);
+          setLoadedMineOnce(true);
+        }
+        if (needsSchemaRef.current) {
+          onNeedsSchemaSetupChange(false);
+        }
+      } catch (err) {
+        if (isMissingSchemaError(err)) {
+          onNeedsSchemaSetupChange(true);
+          applyOfflineFallback();
+        } else {
+          setError(formatSupabaseError(err, 'Failed to load levels.'));
+        }
+      } finally {
+        setLoading(false);
+      }
+
+      // Fetch live WebSocket server population (gracefully skipped on static Vercel deploy)
+      try {
+        const res = await fetch('/api/rooms');
+        if (res.ok) {
+          const json = (await res.json()) as {
+            rooms?: Record<string, number>;
+            totalOnline?: number;
+          };
+          if (json.rooms) setRoomCounts(json.rooms);
+          if (typeof json.totalOnline === 'number') setTotalOnline(json.totalOnline);
+        }
+      } catch {
+        // Running in static serverless mode
+      }
+    },
+    [applyOfflineFallback, onNeedsSchemaSetupChange, profile.uid]
+  );
 
   useEffect(() => {
-    void loadLevels();
-  }, [loadLevels]);
+    void loadTabLevels('server', false);
+  }, [loadTabLevels]);
+
+  const handleSwitchTab = (tab: 'server' | 'mine') => {
+    setActiveTab(tab);
+    if (tab === 'mine' && !loadedMineOnce) {
+      void loadTabLevels('mine', false);
+    }
+  };
+
+  const handleCopySql = async () => {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+      setCopiedSql(true);
+      window.setTimeout(() => setCopiedSql(false), 2500);
+    } catch {
+      setError('Could not copy automatically — open supabase/schema.sql in the project files.');
+    }
+  };
+
+  const handleImportFromFirebaseCloud = async () => {
+    if (needsSchemaSetup) {
+      setImportError('Run the one-time Supabase SQL setup script first so imported levels have a table to save into.');
+      return;
+    }
+    setImportingCloud(true);
+    setImportError(null);
+    setImportStatus(null);
+    try {
+      const result = await fetchLevelsFromFirebase(includePublicFirebase);
+      if (result.quotaExceeded) {
+        setImportError(
+          'Firebase Firestore is still at its daily quota limit (resets at midnight Pacific). Try "Import from Browser Cache" below right now, or click this button again after midnight!'
+        );
+        return;
+      }
+      if (result.levels.length === 0) {
+        setImportStatus(
+          `Signed in to Firebase (${result.firebaseEmail || 'Google account'}), but no levels were found.`
+        );
+        return;
+      }
+      const summary = await importLevelsToSupabase(profile, result.levels);
+      setImportStatus(
+        `Imported ${summary.imported} level${summary.imported === 1 ? '' : 's'} into Supabase${
+          summary.skipped > 0 ? ` (${summary.skipped} already existed)` : ''
+        }${summary.failed > 0 ? ` (${summary.failed} skipped due to errors)` : ''}!`
+      );
+      setLoadedMineOnce(false);
+      await loadTabLevels(activeTab, true);
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: string }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user') {
+        setImportError('Google sign-in popup was closed. Click again when ready.');
+      } else {
+        setImportError(err instanceof Error ? err.message : 'Failed to import levels from Firebase.');
+      }
+    } finally {
+      setImportingCloud(false);
+    }
+  };
+
+  const handleImportFromBrowserCache = async () => {
+    if (needsSchemaSetup) {
+      setImportError('Run the one-time Supabase SQL setup script first so imported levels have a table to save into.');
+      return;
+    }
+    setImportingCache(true);
+    setImportError(null);
+    setImportStatus(null);
+    try {
+      const cached = collectBrowserCachedLevels();
+      if (cached.length === 0) {
+        setImportStatus(
+          'No cached Firebase levels were found in this browser. Once Firebase resets at midnight Pacific, use "Import from Firebase Cloud" above!'
+        );
+        return;
+      }
+      const summary = await importLevelsToSupabase(profile, cached);
+      setImportStatus(
+        `Copied ${summary.imported} cached level${summary.imported === 1 ? '' : 's'} into Supabase${
+          summary.skipped > 0 ? ` (${summary.skipped} already existed)` : ''
+        }!`
+      );
+      setLoadedMineOnce(false);
+      await loadTabLevels(activeTab, true);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to import cached levels.');
+    } finally {
+      setImportingCache(false);
+    }
+  };
 
   const handleCreateLevel = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreating(true);
     setError(null);
+    const tpl = LEVEL_TEMPLATES.find((t) => t.id === newTemplateId) ?? LEVEL_TEMPLATES[0];
+    const cleanWidth = sanitizeLevelWidth(newWidth);
+    const cleanTimeLimit = newTimeLimitEnabled
+      ? sanitizeTimeLimitSec(newTimeLimitSec) ?? 30
+      : null;
+
+    const createLocalFallbackLevel = (): LevelRecord => {
+      const localLevel: LevelRecord = {
+        id: `local_${Date.now().toString(36)}`,
+        title: sanitizeTitle(newTitle),
+        theme: newTheme,
+        width: cleanWidth,
+        height: LEVEL_HEIGHT,
+        ownerId: profile.uid,
+        ownerName: profile.username,
+        isPublic: false,
+        allowCollab: false,
+        requireAllCoins: newRequireAllCoins,
+        timeLimitSec: cleanTimeLimit,
+        tiles: tpl.createTiles(),
+        bgTiles: {},
+        playCount: 0,
+        bestTimeMs: null,
+        bestTimePlayerId: null,
+        bestTimePlayerName: null,
+      };
+      saveLocalOfflineLevel(profile.uid, localLevel);
+      setMyLevels((prev) => [localLevel, ...prev]);
+      return localLevel;
+    };
+
     try {
-      const tpl =
-        LEVEL_TEMPLATES.find((t) => t.id === newTemplateId) ?? LEVEL_TEMPLATES[0];
+      if (needsSchemaSetup) {
+        const localCreated = createLocalFallbackLevel();
+        setShowCreateModal(false);
+        onOpenLevel(localCreated, false);
+        return;
+      }
       const created = await createNewLevel({
         owner: profile,
         title: newTitle,
         theme: newTheme,
-        width: sanitizeLevelWidth(newWidth),
+        width: cleanWidth,
         isPublic: newIsPublic,
         allowCollab: newAllowCollab,
         requireAllCoins: newRequireAllCoins,
-        timeLimitSec: newTimeLimitEnabled
-          ? sanitizeTimeLimitSec(newTimeLimitSec) ?? 30
-          : null,
+        timeLimitSec: cleanTimeLimit,
         tiles: tpl.createTiles(),
       });
       onProfileUpdate({
@@ -173,7 +391,14 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       setShowCreateModal(false);
       onOpenLevel(created, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not create level.');
+      if (isMissingSchemaError(err)) {
+        onNeedsSchemaSetupChange(true);
+        const localCreated = createLocalFallbackLevel();
+        setShowCreateModal(false);
+        onOpenLevel(localCreated, false);
+      } else {
+        setError(formatSupabaseError(err, 'Could not create level.'));
+      }
     } finally {
       setCreating(false);
     }
@@ -192,8 +417,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       } else {
         onOpenLevel(found, false);
       }
-    } catch {
-      setError('Could not open that level ID.');
+    } catch (err) {
+      setError(formatSupabaseError(err, 'Could not open that level ID.'));
     } finally {
       setJoiningCode(false);
     }
@@ -211,7 +436,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       });
       setShowProfileModal(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update profile.');
+      setError(formatSupabaseError(err, 'Failed to update profile.'));
     } finally {
       setSavingProfile(false);
     }
@@ -221,11 +446,15 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
     e.stopPropagation();
     setDeletingId(levelId);
     try {
-      await deleteLevelById(levelId);
+      if (isLocalOnlyLevelId(levelId)) {
+        deleteLocalOfflineLevel(profile.uid, levelId);
+      } else {
+        await deleteLevelById(levelId);
+      }
       setMyLevels((prev) => prev.filter((l) => l.id !== levelId));
       setPublicLevels((prev) => prev.filter((l) => l.id !== levelId));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete level.');
+      setError(formatSupabaseError(err, 'Failed to delete level.'));
     } finally {
       setDeletingId(null);
     }
@@ -233,6 +462,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
   const handleToggleCollab = async (e: React.MouseEvent, lvl: LevelRecord) => {
     e.stopPropagation();
+    if (isLocalOnlyLevelId(lvl.id)) return;
     const nextAllow = !lvl.allowCollab;
     setTogglingCollabId(lvl.id);
     try {
@@ -242,7 +472,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       setMyLevels(patch);
       setPublicLevels(patch);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update editing permission.');
+      setError(formatSupabaseError(err, 'Could not update editing permission.'));
     } finally {
       setTogglingCollabId(null);
     }
@@ -259,7 +489,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         <nav className="flex items-center gap-6 text-sm font-medium">
           <button
             type="button"
-            onClick={() => setActiveTab('server')}
+            onClick={() => handleSwitchTab('server')}
             className={`pb-0.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'server'
                 ? 'text-white border-b-2 border-emerald-400'
@@ -270,7 +500,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('mine')}
+            onClick={() => handleSwitchTab('mine')}
             className={`pb-0.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'mine'
                 ? 'text-white border-b-2 border-emerald-400'
@@ -296,7 +526,19 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           </button>
         </nav>
 
-        <div className="shrink-0">
+        <div className="shrink-0 flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setImportError(null);
+              setImportStatus(null);
+              setShowImportModal(true);
+            }}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-amber-400" />
+            <span>Import from Firebase</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowCreateModal(true)}
@@ -383,7 +625,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               </form>
               <button
                 type="button"
-                onClick={() => void loadLevels()}
+                onClick={() => void loadTabLevels(activeTab, true)}
                 title="Refresh levels"
                 className="p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700 transition-colors cursor-pointer"
               >
@@ -391,6 +633,49 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               </button>
             </div>
           </div>
+
+          {needsSchemaSetup && (
+            <div className="px-4 py-4 rounded-xl bg-amber-950/75 border border-amber-400/40 text-sm text-amber-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-amber-200">
+                    One-time Supabase SQL setup needed
+                  </div>
+                  <p className="text-xs text-amber-100/85 leading-relaxed">
+                    Click &ldquo;Copy SQL Setup Script&rdquo;, paste it into your Supabase SQL Editor, click
+                    <strong> Run</strong>, and then click <strong>Retry Connection</strong>.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleCopySql()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-amber-400/50 text-amber-200 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  {copiedSql ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedSql ? 'Copied SQL!' : 'Copy SQL Setup Script'}</span>
+                </button>
+                <a
+                  href="https://supabase.com/dashboard/project/pzpjyobuigtcfiuzdszi/sql/new"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
+                >
+                  <span>Open SQL Editor</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void loadTabLevels(activeTab, true)}
+                  className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  Retry Connection
+                </button>
+              </div>
+            </div>
+          )}
 
           {error && (
             <div className="px-4 py-3 rounded-lg bg-rose-950/70 border border-rose-500/40 text-sm text-rose-200 flex items-center justify-between gap-4">
@@ -529,7 +814,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                       </div>
 
                       <div className="flex flex-col gap-2 pt-2 border-t border-slate-800/80">
-                        {isOwner && (
+                        {isOwner && !isLocalOnlyLevelId(lvl.id) && (
                           <button
                             type="button"
                             role="switch"
@@ -878,7 +1163,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               <div className="flex items-center justify-between pt-3 border-t border-slate-800">
                 <button
                   type="button"
-                  onClick={() => void signOut(auth)}
+                  onClick={() => void supabase.auth.signOut()}
                   className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium text-rose-300 hover:bg-rose-950/60 transition-colors cursor-pointer"
                 >
                   <LogOut className="w-4 h-4" />
@@ -902,6 +1187,130 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Import Levels from Firebase Modal */}
+      {showImportModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Download className="w-5 h-5 text-amber-400" />
+                <h2 className="font-display text-xl font-bold text-white">
+                  Import Levels from Firebase
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Copy all your existing Graviterra levels (blocks, background walls, themes, settings,
+              and fastest clear records) from Firebase into your new Supabase database. Re-running
+              import skips duplicates automatically.
+            </p>
+
+            <div className="space-y-3">
+              {/* Option 1: Direct from Firebase Cloud */}
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                <div>
+                  <div className="text-sm font-semibold text-white">
+                    1. Import from Firebase Cloud Account
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Sign in with your old Google/Firebase account to pull all saved levels once
+                    Firestore&apos;s daily quota resets (midnight Pacific).
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includePublicFirebase}
+                    onChange={(e) => setIncludePublicFirebase(e.target.checked)}
+                    className="accent-emerald-400 w-4 h-4"
+                  />
+                  <span>Also copy all public server levels from Firebase</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={importingCloud || importingCache}
+                  onClick={() => void handleImportFromFirebaseCloud()}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-bold transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {importingCloud ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Importing from Firebase...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-4 h-4" />
+                      <span>Sign into Firebase &amp; Copy Levels</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Option 2: Instant from Browser Cache */}
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+                <div>
+                  <div className="text-sm font-semibold text-white">
+                    2. Import from Browser Cache (Works Right Now)
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Copies any levels previously cached or saved locally in this browser—even while
+                    Firebase&apos;s quota is locked.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={importingCloud || importingCache}
+                  onClick={() => void handleImportFromBrowserCache()}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {importingCache ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Copying cached levels...</span>
+                    </>
+                  ) : (
+                    <>
+                      <HardDrive className="w-4 h-4 text-sky-400" />
+                      <span>Copy Browser-Cached Levels</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {importStatus && (
+              <div className="px-3.5 py-2.5 rounded-lg bg-emerald-950/75 border border-emerald-500/40 text-xs text-emerald-200 leading-relaxed">
+                {importStatus}
+              </div>
+            )}
+
+            {importError && (
+              <div className="px-3.5 py-2.5 rounded-lg bg-amber-950/75 border border-amber-500/40 text-xs text-amber-200 leading-relaxed">
+                {importError}
+              </div>
+            )}
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="px-4 py-2 rounded-lg text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

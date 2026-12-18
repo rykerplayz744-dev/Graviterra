@@ -43,13 +43,17 @@ import {
 } from '../engine/physics';
 import { PixelShaderCompositor } from '../engine/pixelShader';
 import { soundFX } from '../engine/sound';
+import { formatSupabaseError } from '../lib/supabase';
 import {
-  incrementLevelPlays,
+  clearLocalLevelDraft,
+  isLocalOnlyLevelId,
   sanitizeBgTilesMap,
   sanitizeLevelWidth,
   sanitizeTilesMap,
   sanitizeTimeLimitSec,
   saveLevelTiles,
+  saveLocalLevelDraft,
+  saveLocalOfflineLevel,
   setLevelAllowCollab,
   submitFastestClear,
   subscribeToLevelDocument,
@@ -248,11 +252,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const localEmoteRef = useRef<{ text: string; until: number } | null>(null);
 
   const mpSessionRef = useRef<MultiplayerSession | null>(null);
+  const transportRef = useRef<TransportMode>('connecting');
   const saveTimerRef = useRef<number | null>(null);
   const maxWaitTimerRef = useRef<number | null>(null);
   const saveInFlightRef = useRef<boolean>(false);
   const pendingSaveAfterFlightRef = useRef<boolean>(false);
   const localDirtyRef = useRef<boolean>(false);
+  const lastSavedVersionRef = useRef<number>(0);
+  const quotaHaltedRef = useRef<boolean>(false);
   const noticeTimerRef = useRef<number | null>(null);
 
   // Sync refs with UI state
@@ -323,18 +330,48 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       window.clearTimeout(maxWaitTimerRef.current);
       maxWaitTimerRef.current = null;
     }
+    if (tileVersionRef.current === lastSavedVersionRef.current && !localDirtyRef.current) {
+      return;
+    }
     if (saveInFlightRef.current) {
       pendingSaveAfterFlightRef.current = true;
       return;
     }
 
-    saveInFlightRef.current = true;
     const versionAtStart = tileVersionRef.current;
     const tilesSnapshot = { ...tilesRef.current };
     const bgTilesSnapshot = { ...bgTilesRef.current };
+
+    // Local-only offline levels or quota-halted sessions save straight to browser localStorage
+    if (isLocalOnlyLevelId(initialLevel.id) || quotaHaltedRef.current) {
+      saveLocalLevelDraft(initialLevel.id, tilesSnapshot, bgTilesSnapshot, levelWidthRef.current);
+      if (isLocalOnlyLevelId(initialLevel.id)) {
+        setLevelMeta((prev) => {
+          const updated: LevelRecord = {
+            ...prev,
+            width: levelWidthRef.current,
+            tiles: tilesSnapshot,
+            bgTiles: bgTilesSnapshot,
+            bestTimeMs: null,
+            bestTimePlayerId: null,
+            bestTimePlayerName: null,
+          };
+          saveLocalOfflineLevel(profile.uid, updated);
+          return updated;
+        });
+      }
+      lastSavedVersionRef.current = versionAtStart;
+      localDirtyRef.current = false;
+      setSaveStatus('saved');
+      return;
+    }
+
+    saveInFlightRef.current = true;
     setSaveStatus('saving');
     try {
       await saveLevelTiles(initialLevel.id, tilesSnapshot, bgTilesSnapshot, levelWidthRef.current);
+      clearLocalLevelDraft(initialLevel.id);
+      lastSavedVersionRef.current = versionAtStart;
       const hasNewerEdits = tileVersionRef.current !== versionAtStart;
       if (!hasNewerEdits) {
         localDirtyRef.current = false;
@@ -352,9 +389,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               bestTimePlayerName: null,
             }
       );
-    } catch {
+    } catch (err) {
+      saveLocalLevelDraft(initialLevel.id, tilesSnapshot, bgTilesSnapshot, levelWidthRef.current);
       setSaveStatus('dirty');
-      showNotice('Could not save changes to server.');
+      showNotice(formatSupabaseError(err, 'Could not save changes to server.'));
     } finally {
       saveInFlightRef.current = false;
       if (pendingSaveAfterFlightRef.current) {
@@ -362,7 +400,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         void persistTilesNow();
       }
     }
-  }, [initialLevel.id, showNotice]);
+  }, [initialLevel.id, profile.uid, showNotice]);
 
   const scheduleAutoSave = useCallback(() => {
     if (!canEditRef.current) return;
@@ -371,20 +409,24 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
     }
+
+    // Live tile patches already broadcast instantly over WebSocket / Supabase Realtime,
+    // so full-level Postgres saves debounce cleanly at 1.2s (or 2.0s over WS).
+    const usingWs = transportRef.current === 'websocket';
+    const debounceMs = isLocalOnlyLevelId(initialLevel.id) ? 500 : usingWs ? 2000 : 1200;
     saveTimerRef.current = window.setTimeout(() => {
       void persistTilesNow();
-    }, 220);
+    }, debounceMs);
 
-    // Ensure continuous painting/erasing flushes live to players every 350ms
-    if (maxWaitTimerRef.current === null) {
+    if (!usingWs && !isLocalOnlyLevelId(initialLevel.id) && maxWaitTimerRef.current === null) {
       maxWaitTimerRef.current = window.setTimeout(() => {
         maxWaitTimerRef.current = null;
         if (localDirtyRef.current) {
           void persistTilesNow();
         }
-      }, 350);
+      }, 3000);
     }
-  }, [persistTilesNow]);
+  }, [initialLevel.id, persistTilesNow]);
 
   const applyTileChange = useCallback(
     (
@@ -683,6 +725,22 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const handleGoalReached = useCallback(
     async (finishTimeSec: number) => {
       const clearMs = Math.max(100, Math.round(finishTimeSec * 1000));
+      if (isLocalOnlyLevelId(initialLevel.id)) {
+        setLevelMeta((prev) => {
+          if (prev.bestTimeMs != null && clearMs >= prev.bestTimeMs) return prev;
+          setNewRecordAchieved(true);
+          const next: LevelRecord = {
+            ...prev,
+            bestTimeMs: clearMs,
+            bestTimePlayerId: profile.uid,
+            bestTimePlayerName: profile.username,
+          };
+          saveLocalOfflineLevel(profile.uid, next);
+          return next;
+        });
+        return;
+      }
+      if (quotaHaltedRef.current) return;
       const res = await submitFastestClear(initialLevel.id, clearMs, profile);
       if (!res) return;
       if (res.isNewRecord) {
@@ -736,16 +794,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const shrinking = nextWidth < sanitizeLevelWidth(levelMeta.width);
     setSavingSettings(true);
     try {
-      await updateLevelSettings(levelMeta.id, {
-        title: editTitle,
-        theme: editTheme,
-        width: nextWidth,
-        isPublic: editPublic,
-        allowCollab: editCollab,
-        requireAllCoins: editRequireAllCoins,
-        timeLimitSec: nextTimeLimit,
-        ...(shrinking ? { tiles: tilesRef.current, bgTiles: bgTilesRef.current } : {}),
-      });
+      if (!isLocalOnlyLevelId(levelMeta.id) && !quotaHaltedRef.current) {
+        await updateLevelSettings(levelMeta.id, {
+          title: editTitle,
+          theme: editTheme,
+          width: nextWidth,
+          isPublic: editPublic,
+          allowCollab: editCollab,
+          requireAllCoins: editRequireAllCoins,
+          timeLimitSec: nextTimeLimit,
+          ...(shrinking ? { tiles: tilesRef.current, bgTiles: bgTilesRef.current } : {}),
+        });
+      }
       levelWidthRef.current = nextWidth;
       if (shrinking) {
         tilesRef.current = sanitizeTilesMap(tilesRef.current, nextWidth);
@@ -753,26 +813,32 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         tileVersionRef.current += 1;
         recountCoins();
       }
-      setLevelMeta((prev) => ({
-        ...prev,
-        title: editTitle.trim() || prev.title,
-        theme: editTheme,
-        width: nextWidth,
-        isPublic: editPublic,
-        allowCollab: editCollab,
-        requireAllCoins: editRequireAllCoins,
-        timeLimitSec: nextTimeLimit,
-        ...(shrinking
-          ? { tiles: { ...tilesRef.current }, bgTiles: { ...bgTilesRef.current } }
-          : {}),
-        bestTimeMs: null,
-        bestTimePlayerId: null,
-        bestTimePlayerName: null,
-      }));
+      setLevelMeta((prev) => {
+        const nextMeta: LevelRecord = {
+          ...prev,
+          title: editTitle.trim() || prev.title,
+          theme: editTheme,
+          width: nextWidth,
+          isPublic: editPublic,
+          allowCollab: editCollab,
+          requireAllCoins: editRequireAllCoins,
+          timeLimitSec: nextTimeLimit,
+          ...(shrinking
+            ? { tiles: { ...tilesRef.current }, bgTiles: { ...bgTilesRef.current } }
+            : {}),
+          bestTimeMs: null,
+          bestTimePlayerId: null,
+          bestTimePlayerName: null,
+        };
+        if (isLocalOnlyLevelId(levelMeta.id)) {
+          saveLocalOfflineLevel(profile.uid, nextMeta);
+        }
+        return nextMeta;
+      });
       setShowSettingsModal(false);
-      showNotice('Level settings updated.');
-    } catch {
-      showNotice('Could not update level settings.');
+      showNotice(isLocalOnlyLevelId(levelMeta.id) ? 'Local level settings updated.' : 'Level settings updated.');
+    } catch (err) {
+      showNotice(formatSupabaseError(err, 'Could not update level settings.'));
     } finally {
       setSavingSettings(false);
     }
@@ -785,36 +851,52 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     if (nextWidth === currentWidth) return;
     setResizingWidth(true);
     try {
-      const { tiles: cleanedTiles, bgTiles: cleanedBgTiles } = await updateLevelWidth(
-        levelMeta.id,
-        nextWidth,
-        tilesRef.current,
-        bgTilesRef.current
-      );
+      let cleanedTiles: Record<string, TileCode>;
+      let cleanedBgTiles: Record<string, BgTileCode>;
+      if (isLocalOnlyLevelId(levelMeta.id)) {
+        cleanedTiles = sanitizeTilesMap(tilesRef.current, nextWidth);
+        cleanedBgTiles = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, cleanedTiles);
+      } else {
+        const res = await updateLevelWidth(
+          levelMeta.id,
+          nextWidth,
+          tilesRef.current,
+          bgTilesRef.current
+        );
+        cleanedTiles = res.tiles;
+        cleanedBgTiles = res.bgTiles;
+      }
       tilesRef.current = cleanedTiles;
       bgTilesRef.current = cleanedBgTiles;
       tileVersionRef.current += 1;
+      lastSavedVersionRef.current = tileVersionRef.current;
       levelWidthRef.current = nextWidth;
       localDirtyRef.current = false;
       setSaveStatus('saved');
       recountCoins();
-      setLevelMeta((prev) => ({
-        ...prev,
-        width: nextWidth,
-        tiles: cleanedTiles,
-        bgTiles: cleanedBgTiles,
-        bestTimeMs: null,
-        bestTimePlayerId: null,
-        bestTimePlayerName: null,
-      }));
+      setLevelMeta((prev) => {
+        const nextMeta: LevelRecord = {
+          ...prev,
+          width: nextWidth,
+          tiles: cleanedTiles,
+          bgTiles: cleanedBgTiles,
+          bestTimeMs: null,
+          bestTimePlayerId: null,
+          bestTimePlayerName: null,
+        };
+        if (isLocalOnlyLevelId(levelMeta.id)) {
+          saveLocalOfflineLevel(profile.uid, nextMeta);
+        }
+        return nextMeta;
+      });
       setEditWidth(nextWidth);
       showNotice(
         nextWidth > currentWidth
           ? `Extended level length to ${nextWidth} blocks.`
           : `Shortened level length to ${nextWidth} blocks.`
       );
-    } catch {
-      showNotice('Could not resize level length.');
+    } catch (err) {
+      showNotice(formatSupabaseError(err, 'Could not resize level length.'));
     } finally {
       setResizingWidth(false);
     }
@@ -840,24 +922,19 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
   };
 
-  // Increment play count once on entry if public
+  // Real-time Supabase Postgres level document subscription (skipped for local offline levels)
   useEffect(() => {
-    if (initialLevel.isPublic) {
-      void incrementLevelPlays(initialLevel.id);
-    }
-  }, [initialLevel.id, initialLevel.isPublic]);
-
-  // Real-time Firestore level document subscription (keeps metadata & Vercel fallback tile edits synced)
-  useEffect(() => {
+    if (isLocalOnlyLevelId(initialLevel.id)) return;
     const unsub = subscribeToLevelDocument(
       initialLevel.id,
       (updated) => {
         setLevelMeta(updated);
-        // Apply Firestore tile snapshot when we don't have unsaved local strokes pending
+        // Apply remote tile snapshot when we don't have unsaved local strokes pending
         if (!localDirtyRef.current) {
           tilesRef.current = { ...updated.tiles };
           bgTilesRef.current = { ...(updated.bgTiles ?? {}) };
           tileVersionRef.current += 1;
+          lastSavedVersionRef.current = tileVersionRef.current;
           recountCoins();
           if (modeRef.current === 'play') {
             setHud((prev) =>
@@ -869,7 +946,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       },
       () => {
-        // Non-fatal snapshot error
+        // Non-fatal subscription error
       }
     );
     return unsub;
@@ -893,6 +970,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         showNotice(`${byName} started a collaborative playtest!`);
       },
       onTransportChange: (nextTransport) => {
+        transportRef.current = nextTransport;
         setTransport(nextTransport);
       },
     });
@@ -900,12 +978,28 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
     return () => {
       if (localDirtyRef.current && canEditRef.current) {
-        void saveLevelTiles(
-          initialLevel.id,
-          tilesRef.current,
-          bgTilesRef.current,
-          levelWidthRef.current
-        );
+        if (isLocalOnlyLevelId(initialLevel.id) || quotaHaltedRef.current) {
+          saveLocalLevelDraft(
+            initialLevel.id,
+            tilesRef.current,
+            bgTilesRef.current,
+            levelWidthRef.current
+          );
+        } else {
+          void saveLevelTiles(
+            initialLevel.id,
+            tilesRef.current,
+            bgTilesRef.current,
+            levelWidthRef.current
+          ).catch(() => {
+            saveLocalLevelDraft(
+              initialLevel.id,
+              tilesRef.current,
+              bgTilesRef.current,
+              levelWidthRef.current
+            );
+          });
+        }
       }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -2016,7 +2110,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 <Users className="w-3 h-3 text-emerald-400" />
                 <span>{onlinePeers.length + 1} in room</span>
                 <span aria-hidden="true">·</span>
-                <span>{transport === 'websocket' ? 'Live Server' : 'Cloud Sync'}</span>
+                <span>{transport === 'websocket' ? 'Live Server' : 'Realtime Sync'}</span>
                 <span aria-hidden="true">·</span>
                 {levelMeta.bestTimeMs != null ? (
                   <span
