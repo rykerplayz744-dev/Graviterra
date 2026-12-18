@@ -19,16 +19,21 @@ import {
 } from 'firebase/firestore';
 import {
   AVATAR_COLORS,
+  BgTileCode,
   LEVEL_HEIGHT,
   LEVEL_WIDTH,
   LevelRecord,
   LevelTheme,
+  MAX_LEVEL_WIDTH,
   MAX_TILES_PER_LEVEL,
+  MIN_LEVEL_WIDTH,
   PlayerProfile,
   PlayMode,
   RemotePlayer,
   TileCode,
+  VALID_BG_TILE_CODES,
   VALID_TILE_CODES,
+  isTerrainTile,
   parseTileKey,
 } from '../types/game';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -55,13 +60,48 @@ export function sanitizeColor(raw: string | undefined): string {
   return AVATAR_COLORS[0];
 }
 
-export function sanitizeTilesMap(tiles: Record<string, TileCode>): Record<string, TileCode> {
+export function sanitizeTimeLimitSec(raw: unknown): number | null {
+  if (raw == null || raw === '') return null;
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.max(5, Math.min(3600, Math.round(num)));
+}
+
+export function sanitizeLevelWidth(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return LEVEL_WIDTH;
+  return Math.max(MIN_LEVEL_WIDTH, Math.min(MAX_LEVEL_WIDTH, Math.round(num)));
+}
+
+export function sanitizeTilesMap(
+  tiles: Record<string, TileCode>,
+  maxWidth = MAX_LEVEL_WIDTH
+): Record<string, TileCode> {
   const clean: Record<string, TileCode> = {};
   let count = 0;
   for (const [key, val] of Object.entries(tiles)) {
     if (count >= MAX_TILES_PER_LEVEL) break;
-    if (!parseTileKey(key)) continue;
+    if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
     if (!VALID_TILE_CODES.has(val)) continue;
+    clean[key] = val;
+    count++;
+  }
+  return clean;
+}
+
+export function sanitizeBgTilesMap(
+  bgTiles: Record<string, BgTileCode> | undefined,
+  maxWidth = MAX_LEVEL_WIDTH,
+  fgTiles?: Record<string, TileCode>
+): Record<string, BgTileCode> {
+  const clean: Record<string, BgTileCode> = {};
+  if (!bgTiles || typeof bgTiles !== 'object') return clean;
+  let count = 0;
+  for (const [key, val] of Object.entries(bgTiles)) {
+    if (count >= MAX_TILES_PER_LEVEL) break;
+    if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
+    if (!VALID_BG_TILE_CODES.has(val)) continue;
+    if (fgTiles && isTerrainTile(fgTiles[key])) continue;
     clean[key] = val;
     count++;
   }
@@ -161,18 +201,27 @@ export async function updatePlayerProfile(
 function docToLevel(id: string, data: Record<string, unknown>): LevelRecord {
   const rawTiles =
     data.tiles && typeof data.tiles === 'object' ? (data.tiles as Record<string, TileCode>) : {};
+  const rawBgTiles =
+    data.bgTiles && typeof data.bgTiles === 'object'
+      ? (data.bgTiles as Record<string, BgTileCode>)
+      : {};
+  const width = sanitizeLevelWidth(data.width);
+  const cleanTiles = sanitizeTilesMap(rawTiles, width);
+  const cleanBgTiles = sanitizeBgTilesMap(rawBgTiles, width, cleanTiles);
   return {
     id,
     title: typeof data.title === 'string' ? data.title : 'Untitled Course',
     theme: sanitizeTheme(typeof data.theme === 'string' ? data.theme : 'meadow'),
-    width: typeof data.width === 'number' ? data.width : LEVEL_WIDTH,
+    width,
     height: typeof data.height === 'number' ? data.height : LEVEL_HEIGHT,
     ownerId: typeof data.ownerId === 'string' ? data.ownerId : '',
     ownerName: typeof data.ownerName === 'string' ? data.ownerName : 'Creator',
     isPublic: Boolean(data.isPublic),
     allowCollab: Boolean(data.allowCollab),
     requireAllCoins: Boolean(data.requireAllCoins),
-    tiles: sanitizeTilesMap(rawTiles),
+    timeLimitSec: sanitizeTimeLimitSec(data.timeLimitSec),
+    tiles: cleanTiles,
+    bgTiles: cleanBgTiles,
     playCount: typeof data.playCount === 'number' ? data.playCount : 0,
     bestTimeMs:
       typeof data.bestTimeMs === 'number' && Number.isFinite(data.bestTimeMs)
@@ -235,29 +284,37 @@ export async function createNewLevel(params: {
   owner: PlayerProfile;
   title: string;
   theme: LevelTheme;
+  width?: number;
   isPublic: boolean;
   allowCollab: boolean;
   requireAllCoins?: boolean;
+  timeLimitSec?: number | null;
   tiles: Record<string, TileCode>;
+  bgTiles?: Record<string, BgTileCode>;
 }): Promise<LevelRecord> {
   const id = generateLevelId();
   const cleanTitle = sanitizeTitle(params.title);
   const cleanTheme = sanitizeTheme(params.theme);
-  const cleanTiles = sanitizeTilesMap(params.tiles);
+  const cleanWidth = sanitizeLevelWidth(params.width);
+  const cleanTiles = sanitizeTilesMap(params.tiles, cleanWidth);
+  const cleanBgTiles = sanitizeBgTilesMap(params.bgTiles, cleanWidth, cleanTiles);
   const requireAllCoins = Boolean(params.requireAllCoins);
+  const timeLimitSec = sanitizeTimeLimitSec(params.timeLimitSec);
 
   const levelPayload = {
     id,
     title: cleanTitle,
     theme: cleanTheme,
-    width: LEVEL_WIDTH,
+    width: cleanWidth,
     height: LEVEL_HEIGHT,
     ownerId: params.owner.uid,
     ownerName: sanitizeUsername(params.owner.username),
     isPublic: params.isPublic,
     allowCollab: params.allowCollab,
     requireAllCoins,
+    timeLimitSec,
     tiles: cleanTiles,
+    bgTiles: cleanBgTiles,
     playCount: 0,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -281,14 +338,16 @@ export async function createNewLevel(params: {
     id,
     title: cleanTitle,
     theme: cleanTheme,
-    width: LEVEL_WIDTH,
+    width: cleanWidth,
     height: LEVEL_HEIGHT,
     ownerId: params.owner.uid,
     ownerName: sanitizeUsername(params.owner.username),
     isPublic: params.isPublic,
     allowCollab: params.allowCollab,
     requireAllCoins,
+    timeLimitSec,
     tiles: cleanTiles,
+    bgTiles: cleanBgTiles,
     playCount: 0,
     bestTimeMs: null,
     bestTimePlayerId: null,
@@ -298,12 +357,18 @@ export async function createNewLevel(params: {
 
 export async function saveLevelTiles(
   levelId: string,
-  tiles: Record<string, TileCode>
+  tiles: Record<string, TileCode>,
+  bgTiles: Record<string, BgTileCode> = {},
+  maxWidth = MAX_LEVEL_WIDTH
 ): Promise<void> {
   const path = `levels/${levelId}`;
+  const cleanWidth = sanitizeLevelWidth(maxWidth);
+  const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
+  const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
   try {
     await updateDoc(doc(db, 'levels', levelId), {
-      tiles: sanitizeTilesMap(tiles),
+      tiles: cleanTiles,
+      bgTiles: cleanBgTiles,
       bestTimeMs: null,
       bestTimePlayerId: null,
       bestTimePlayerName: null,
@@ -319,24 +384,66 @@ export async function updateLevelSettings(
   updates: {
     title: string;
     theme: LevelTheme;
+    width: number;
     isPublic: boolean;
     allowCollab: boolean;
     requireAllCoins: boolean;
+    timeLimitSec: number | null;
+    tiles?: Record<string, TileCode>;
+    bgTiles?: Record<string, BgTileCode>;
   }
 ): Promise<void> {
   const path = `levels/${levelId}`;
+  const cleanWidth = sanitizeLevelWidth(updates.width);
+  const payload: Record<string, unknown> = {
+    title: sanitizeTitle(updates.title),
+    theme: sanitizeTheme(updates.theme),
+    width: cleanWidth,
+    isPublic: updates.isPublic,
+    allowCollab: updates.allowCollab,
+    requireAllCoins: Boolean(updates.requireAllCoins),
+    timeLimitSec: sanitizeTimeLimitSec(updates.timeLimitSec),
+    bestTimeMs: null,
+    bestTimePlayerId: null,
+    bestTimePlayerName: null,
+    updatedAt: serverTimestamp(),
+  };
+  let cleanedFg: Record<string, TileCode> | undefined;
+  if (updates.tiles) {
+    cleanedFg = sanitizeTilesMap(updates.tiles, cleanWidth);
+    payload.tiles = cleanedFg;
+  }
+  if (updates.bgTiles) {
+    payload.bgTiles = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedFg);
+  }
+  try {
+    await updateDoc(doc(db, 'levels', levelId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateLevelWidth(
+  levelId: string,
+  width: number,
+  tiles: Record<string, TileCode>,
+  bgTiles: Record<string, BgTileCode> = {}
+): Promise<{ tiles: Record<string, TileCode>; bgTiles: Record<string, BgTileCode> }> {
+  const path = `levels/${levelId}`;
+  const cleanWidth = sanitizeLevelWidth(width);
+  const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
+  const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
   try {
     await updateDoc(doc(db, 'levels', levelId), {
-      title: sanitizeTitle(updates.title),
-      theme: sanitizeTheme(updates.theme),
-      isPublic: updates.isPublic,
-      allowCollab: updates.allowCollab,
-      requireAllCoins: Boolean(updates.requireAllCoins),
+      width: cleanWidth,
+      tiles: cleanTiles,
+      bgTiles: cleanBgTiles,
       bestTimeMs: null,
       bestTimePlayerId: null,
       bestTimePlayerName: null,
       updatedAt: serverTimestamp(),
     });
+    return { tiles: cleanTiles, bgTiles: cleanBgTiles };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -483,7 +590,7 @@ export async function upsertFallbackPresence(
     typeof state.cursorTileX === 'number' &&
     Number.isFinite(state.cursorTileX) &&
     state.cursorTileX >= 0 &&
-    state.cursorTileX < LEVEL_WIDTH
+    state.cursorTileX < MAX_LEVEL_WIDTH
       ? Math.floor(state.cursorTileX)
       : null;
   const cursorTileY =
@@ -500,7 +607,7 @@ export async function upsertFallbackPresence(
       username: sanitizeUsername(profile.username),
       avatarColor: sanitizeColor(profile.avatarColor),
       mode: state.mode === 'play' ? 'play' : 'build',
-      x: Math.round(clampNum(state.x, -400, 4000)),
+      x: Math.round(clampNum(state.x, -400, 9000)),
       y: Math.round(clampNum(state.y, -400, 2400)),
       vx: Math.round(clampNum(state.vx, -1600, 1600)),
       vy: Math.round(clampNum(state.vy, -1600, 1600)),
@@ -562,7 +669,9 @@ export function subscribeToFallbackPresence(
           ? (data.animState as RemotePlayer['animState'])
           : 'idle';
         const cursorTileX =
-          typeof data.cursorTileX === 'number' && data.cursorTileX >= 0 && data.cursorTileX < LEVEL_WIDTH
+          typeof data.cursorTileX === 'number' &&
+          data.cursorTileX >= 0 &&
+          data.cursorTileX < MAX_LEVEL_WIDTH
             ? Math.floor(data.cursorTileX)
             : null;
         const cursorTileY =

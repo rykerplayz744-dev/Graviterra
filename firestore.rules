@@ -71,22 +71,24 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'title', 'theme', 'width', 'height',
-          'ownerId', 'ownerName', 'isPublic', 'allowCollab', 'requireAllCoins',
-          'tiles', 'playCount',
+          'ownerId', 'ownerName', 'isPublic', 'allowCollab', 'requireAllCoins', 'timeLimitSec',
+          'tiles', 'bgTiles', 'playCount',
           'bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName',
           'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == levelId && data.id.size() <= 64 && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 60
         && isValidTheme(data.theme)
-        && data.width is int && data.width == 64
+        && data.width is int && data.width >= 24 && data.width <= 256
         && data.height is int && data.height == 32
         && data.ownerId is string && isValidId(data.ownerId)
         && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 24
         && data.isPublic is bool
         && data.allowCollab is bool
         && (!('requireAllCoins' in data) || data.requireAllCoins is bool)
-        && data.tiles is map && data.tiles.size() <= 1600
+        && (!('timeLimitSec' in data) || data.timeLimitSec == null || (data.timeLimitSec is int && data.timeLimitSec >= 5 && data.timeLimitSec <= 3600))
+        && data.tiles is map && data.tiles.size() <= 4500
+        && (!('bgTiles' in data) || (data.bgTiles is map && data.bgTiles.size() <= 4500))
         && data.playCount is int && data.playCount >= 0 && data.playCount <= 10000000
         && (!('bestTimeMs' in data) || data.bestTimeMs == null || (data.bestTimeMs is int && data.bestTimeMs >= 100 && data.bestTimeMs <= 36000000))
         && (!('bestTimePlayerId' in data) || data.bestTimePlayerId == null || isValidId(data.bestTimePlayerId))
@@ -107,7 +109,7 @@ service cloud.firestore {
         && data.username is string && data.username.size() >= 1 && data.username.size() <= 24
         && isValidColor(data.avatarColor)
         && data.mode is string && data.mode in ['build', 'play']
-        && data.x is number && data.x >= -400 && data.x <= 4000
+        && data.x is number && data.x >= -400 && data.x <= 9000
         && data.y is number && data.y >= -400 && data.y <= 2400
         && (!('vx' in data) || (data.vx is number && data.vx >= -1600 && data.vx <= 1600))
         && (!('vy' in data) || (data.vy is number && data.vy >= -1600 && data.vy <= 1600))
@@ -115,7 +117,7 @@ service cloud.firestore {
         && data.gravY is int && data.gravY in [-1, 0, 1]
         && (!('facing' in data) || (data.facing is int && data.facing in [-1, 1]))
         && (!('animState' in data) || (data.animState is string && data.animState in ['idle', 'run', 'jump', 'fall']))
-        && (!('cursorTileX' in data) || data.cursorTileX == null || (data.cursorTileX is int && data.cursorTileX >= 0 && data.cursorTileX < 64))
+        && (!('cursorTileX' in data) || data.cursorTileX == null || (data.cursorTileX is int && data.cursorTileX >= 0 && data.cursorTileX < 256))
         && (!('cursorTileY' in data) || data.cursorTileY == null || (data.cursorTileY is int && data.cursorTileY >= 0 && data.cursorTileY < 32))
         && data.updatedAt is timestamp;
     }
@@ -201,27 +203,27 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
         && incoming().ownerName == existing().ownerName
-        && incoming().width == existing().width
         && incoming().height == existing().height
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: Owner updates settings or tiles (and may reset fastest record to null)
+          // Action 1: Owner updates settings, width, or tiles/bgTiles (and may reset fastest record to null)
           (
             existing().ownerId == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'theme', 'isPublic', 'allowCollab', 'requireAllCoins', 'tiles',
+              'title', 'theme', 'width', 'isPublic', 'allowCollab', 'requireAllCoins', 'timeLimitSec',
+              'tiles', 'bgTiles',
               'bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName', 'updatedAt'
             ])
             && recordResetOrUntouched()
           )
           ||
-          // Action 2: Verified collaborator edits tiles on public collaborative level (and may reset fastest record to null)
+          // Action 2: Verified collaborator edits tiles/bgTiles on public collaborative level (and may reset fastest record to null)
           (
             existing().isPublic == true
             && existing().allowCollab == true
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'tiles', 'bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName', 'updatedAt'
+              'tiles', 'bgTiles', 'bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName', 'updatedAt'
             ])
             && recordResetOrUntouched()
           )

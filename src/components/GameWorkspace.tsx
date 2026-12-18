@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AnyTileCode,
+  BG_TILE_CATALOG,
+  BgTileCode,
   EditorTool,
   LEVEL_HEIGHT,
-  LEVEL_WIDTH,
   LevelRecord,
   LevelTheme,
+  MAX_LEVEL_WIDTH,
   MAX_TILES_PER_LEVEL,
+  MIN_LEVEL_WIDTH,
   PlayerProfile,
   PlayMode,
   RemotePlayer,
@@ -15,11 +19,14 @@ import {
   TileCode,
   TilePatch,
   formatClearTime,
+  isBgTileCode,
+  isTerrainTile,
   parseTileKey,
   tileKey,
 } from '../types/game';
 import {
   THEME_PALETTES,
+  drawBgTile,
   drawParallaxBackdrop,
   drawTile,
 } from '../engine/autotile';
@@ -38,11 +45,16 @@ import { PixelShaderCompositor } from '../engine/pixelShader';
 import { soundFX } from '../engine/sound';
 import {
   incrementLevelPlays,
+  sanitizeBgTilesMap,
+  sanitizeLevelWidth,
+  sanitizeTilesMap,
+  sanitizeTimeLimitSec,
   saveLevelTiles,
   setLevelAllowCollab,
   submitFastestClear,
   subscribeToLevelDocument,
   updateLevelSettings,
+  updateLevelWidth,
 } from '../lib/levelService';
 import { MultiplayerSession, TransportMode } from '../lib/multiplayer';
 import { PerfMode } from '../lib/preferences';
@@ -62,12 +74,15 @@ import {
   Eraser,
   Hammer,
   Lock,
+  Minus,
   Play,
+  Plus,
   RotateCcw,
   Save,
   Settings,
   Share2,
   Sparkles,
+  Timer,
   Trophy,
   Undo2,
   Unlock,
@@ -93,6 +108,7 @@ interface HudTelemetry {
   gravX: number;
   gravY: number;
   finished: boolean;
+  failed: boolean;
   finishTime: number;
 }
 
@@ -103,6 +119,7 @@ const THEME_OPTIONS: Array<{ id: LevelTheme; label: string }> = [
   { id: 'twilight', label: 'Twilight' },
   { id: 'alpine', label: 'Alpine' },
 ];
+const LEVEL_LENGTH_PRESETS = [32, 64, 128, 192, 256];
 
 export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   initialLevel,
@@ -121,7 +138,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     startInPlayMode || !canEdit ? 'play' : 'build'
   );
   const [selectedTool, setSelectedTool] = useState<EditorTool>('g');
-  const [paletteTab, setPaletteTab] = useState<'terrain' | 'gravity' | 'interactive'>('terrain');
+  const [paletteTab, setPaletteTab] = useState<'terrain' | 'gravity' | 'interactive' | 'background'>('terrain');
   const [shaderMode, setShaderMode] = useState<ShaderMode>('subtle');
   const [muted, setMuted] = useState<boolean>(soundFX.isMuted());
   const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving'>('saved');
@@ -134,12 +151,20 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   // Settings form state
   const [editTitle, setEditTitle] = useState(initialLevel.title);
   const [editTheme, setEditTheme] = useState<LevelTheme>(initialLevel.theme);
+  const [editWidth, setEditWidth] = useState<number>(sanitizeLevelWidth(initialLevel.width));
   const [editPublic, setEditPublic] = useState(initialLevel.isPublic);
   const [editCollab, setEditCollab] = useState(initialLevel.allowCollab);
   const [editRequireAllCoins, setEditRequireAllCoins] = useState(
     Boolean(initialLevel.requireAllCoins)
   );
+  const [editTimeLimitEnabled, setEditTimeLimitEnabled] = useState(
+    initialLevel.timeLimitSec != null && initialLevel.timeLimitSec > 0
+  );
+  const [editTimeLimitSec, setEditTimeLimitSec] = useState(
+    String(initialLevel.timeLimitSec ?? 30)
+  );
   const [savingSettings, setSavingSettings] = useState(false);
+  const [resizingWidth, setResizingWidth] = useState(false);
   const [togglingCollab, setTogglingCollab] = useState(false);
   const [newRecordAchieved, setNewRecordAchieved] = useState(false);
 
@@ -151,6 +176,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     gravX: 0,
     gravY: 1,
     finished: false,
+    failed: false,
     finishTime: 0,
   });
 
@@ -169,10 +195,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const tileVersionRef = useRef<number>(1);
 
   const tilesRef = useRef<Record<string, TileCode>>({ ...initialLevel.tiles });
+  const bgTilesRef = useRef<Record<string, BgTileCode>>({ ...(initialLevel.bgTiles ?? {}) });
   const totalCoinsRef = useRef<number>(
     Object.values(initialLevel.tiles).filter((c) => c === 'c').length
   );
   const requireAllCoinsRef = useRef<boolean>(Boolean(initialLevel.requireAllCoins));
+  const timeLimitSecRef = useRef<number | null>(initialLevel.timeLimitSec ?? null);
+  const levelWidthRef = useRef<number>(sanitizeLevelWidth(initialLevel.width));
   const themeRef = useRef<LevelTheme>(initialLevel.theme);
   const modeRef = useRef<PlayMode>(mode);
   const selectedToolRef = useRef<EditorTool>(selectedTool);
@@ -181,6 +210,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const allowCollabRef = useRef<boolean>(Boolean(initialLevel.allowCollab));
   const ownerIdRef = useRef<string>(initialLevel.ownerId);
   const lastGoalLockedNoticeRef = useRef<number>(0);
+  const lastBlockedNoticeRef = useRef<number>(0);
 
   const playerRef = useRef<LocalPlayer>(createLocalPlayer(initialLevel.tiles));
   const remotePlayersRef = useRef<Map<string, RemotePlayer>>(new Map());
@@ -188,7 +218,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const particlesRef = useRef<Particle[]>([]);
   const springTimersRef = useRef<Map<string, number>>(new Map());
   const tilePopTimersRef = useRef<Map<string, number>>(new Map());
-  const undoStackRef = useRef<Array<{ x: number; y: number; prev: TileCode | null }>>([]);
+  const undoStackRef = useRef<Array<{ x: number; y: number; layer: 'fg' | 'bg'; prev: AnyTileCode | null }>>([]);
 
   const cameraRef = useRef({
     x: Math.max(0, findSpawnPoint(initialLevel.tiles).x - 360),
@@ -248,6 +278,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   useEffect(() => {
     requireAllCoinsRef.current = Boolean(levelMeta.requireAllCoins);
   }, [levelMeta.requireAllCoins]);
+  useEffect(() => {
+    timeLimitSecRef.current = levelMeta.timeLimitSec ?? null;
+  }, [levelMeta.timeLimitSec]);
+  useEffect(() => {
+    levelWidthRef.current = sanitizeLevelWidth(levelMeta.width);
+  }, [levelMeta.width]);
 
   // Immediately exit Build Mode if the level creator disables editing for other players
   useEffect(() => {
@@ -295,9 +331,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     saveInFlightRef.current = true;
     const versionAtStart = tileVersionRef.current;
     const tilesSnapshot = { ...tilesRef.current };
+    const bgTilesSnapshot = { ...bgTilesRef.current };
     setSaveStatus('saving');
     try {
-      await saveLevelTiles(initialLevel.id, tilesSnapshot);
+      await saveLevelTiles(initialLevel.id, tilesSnapshot, bgTilesSnapshot, levelWidthRef.current);
       const hasNewerEdits = tileVersionRef.current !== versionAtStart;
       if (!hasNewerEdits) {
         localDirtyRef.current = false;
@@ -350,36 +387,155 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   }, [persistTilesNow]);
 
   const applyTileChange = useCallback(
-    (tx: number, ty: number, nextCode: TileCode | null, broadcast: boolean) => {
-      if (tx < 0 || tx >= LEVEL_WIDTH || ty < 0 || ty >= LEVEL_HEIGHT) return;
+    (
+      tx: number,
+      ty: number,
+      nextCode: AnyTileCode | null,
+      broadcast: boolean,
+      layerOverride?: 'fg' | 'bg'
+    ) => {
+      if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= LEVEL_HEIGHT) return;
       const key = tileKey(tx, ty);
-      const current = tilesRef.current[key] ?? null;
-      if (current === nextCode) return;
 
-      if (nextCode !== null && current === null && Object.keys(tilesRef.current).length >= MAX_TILES_PER_LEVEL) {
+      // Determine target layer ('fg' or 'bg')
+      let targetLayer: 'fg' | 'bg';
+      if (nextCode === null) {
+        if (layerOverride) {
+          targetLayer = layerOverride;
+        } else if (tilesRef.current[key]) {
+          // Erase foreground layer first so interactive/gravity tiles on top of background erase cleanly
+          targetLayer = 'fg';
+        } else if (bgTilesRef.current[key]) {
+          targetLayer = 'bg';
+        } else {
+          return;
+        }
+      } else {
+        targetLayer = isBgTileCode(nextCode) ? 'bg' : 'fg';
+      }
+
+      if (targetLayer === 'bg') {
+        const currentBg = bgTilesRef.current[key] ?? null;
+        const nextBg = nextCode as BgTileCode | null;
+        if (currentBg === nextBg) return;
+
+        // Rule: Background blocks cannot share a cell with normal terrain blocks
+        if (nextBg !== null && isTerrainTile(tilesRef.current[key])) {
+          if (broadcast && performance.now() - lastBlockedNoticeRef.current > 1600) {
+            lastBlockedNoticeRef.current = performance.now();
+            showNotice('Erase the terrain block first to place a background block here.');
+          }
+          return;
+        }
+
+        if (
+          nextBg !== null &&
+          currentBg === null &&
+          Object.keys(bgTilesRef.current).length >= MAX_TILES_PER_LEVEL
+        ) {
+          if (broadcast) showNotice(`Background block limit reached (${MAX_TILES_PER_LEVEL}).`);
+          return;
+        }
+
+        if (broadcast) {
+          undoStackRef.current.push({ x: tx, y: ty, layer: 'bg', prev: currentBg });
+          if (undoStackRef.current.length > 100) undoStackRef.current.shift();
+        }
+
+        if (nextBg === null) {
+          delete bgTilesRef.current[key];
+          tileVersionRef.current += 1;
+          if (broadcast) soundFX.playEraseTile();
+          if (!noGpu) {
+            spawnParticles(
+              particlesRef.current,
+              tx * TILE_SIZE + 16,
+              ty * TILE_SIZE + 16,
+              5,
+              '#64748b',
+              75,
+              2.4
+            );
+          }
+        } else {
+          bgTilesRef.current[key] = nextBg;
+          tileVersionRef.current += 1;
+          if (!noGpu) tilePopTimersRef.current.set(`bg:${key}`, 1.0);
+          if (broadcast) soundFX.playPlaceTile(nextBg);
+          if (!noGpu) {
+            spawnParticles(
+              particlesRef.current,
+              tx * TILE_SIZE + 16,
+              ty * TILE_SIZE + 16,
+              5,
+              '#94a3b8',
+              65,
+              2.2
+            );
+          }
+        }
+
+        setLevelMeta((prev) =>
+          prev.bestTimeMs == null
+            ? prev
+            : {
+                ...prev,
+                bestTimeMs: null,
+                bestTimePlayerId: null,
+                bestTimePlayerName: null,
+              }
+        );
+
+        if (broadcast) {
+          mpSessionRef.current?.sendTilePatch(tx, ty, nextBg, 'bg');
+          scheduleAutoSave();
+        }
+        return;
+      }
+
+      // === Foreground layer ('fg') ===
+      const current = tilesRef.current[key] ?? null;
+      const nextFg = nextCode as TileCode | null;
+      if (current === nextFg) return;
+
+      // Rule: Normal terrain blocks cannot be placed on top of background blocks
+      // (Interactive & Gravity Field blocks CAN be placed on top of background blocks)
+      if (nextFg !== null && isTerrainTile(nextFg) && bgTilesRef.current[key]) {
+        if (broadcast && performance.now() - lastBlockedNoticeRef.current > 1600) {
+          lastBlockedNoticeRef.current = performance.now();
+          showNotice('Normal blocks cannot be placed on top of background blocks.');
+        }
+        return;
+      }
+
+      if (
+        nextFg !== null &&
+        current === null &&
+        Object.keys(tilesRef.current).length >= MAX_TILES_PER_LEVEL
+      ) {
         if (broadcast) showNotice(`Block limit reached (${MAX_TILES_PER_LEVEL}).`);
         return;
       }
 
       // Keep spawn & goal unique when placing a new one
-      if (nextCode === 'st' || nextCode === 'go') {
+      if (nextFg === 'st' || nextFg === 'go') {
         for (const [k, v] of Object.entries(tilesRef.current)) {
-          if (v === nextCode && k !== key) {
+          if (v === nextFg && k !== key) {
             delete tilesRef.current[k];
             const oldPos = parseTileKey(k);
             if (oldPos && broadcast) {
-              mpSessionRef.current?.sendTilePatch(oldPos.x, oldPos.y, null);
+              mpSessionRef.current?.sendTilePatch(oldPos.x, oldPos.y, null, 'fg');
             }
           }
         }
       }
 
       if (broadcast) {
-        undoStackRef.current.push({ x: tx, y: ty, prev: current });
+        undoStackRef.current.push({ x: tx, y: ty, layer: 'fg', prev: current });
         if (undoStackRef.current.length > 100) undoStackRef.current.shift();
       }
 
-      if (nextCode === null) {
+      if (nextFg === null) {
         delete tilesRef.current[key];
         tileVersionRef.current += 1;
         if (broadcast) soundFX.playEraseTile();
@@ -395,10 +551,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           );
         }
       } else {
-        tilesRef.current[key] = nextCode;
+        tilesRef.current[key] = nextFg;
         tileVersionRef.current += 1;
         if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
-        if (broadcast) soundFX.playPlaceTile(nextCode);
+        if (broadcast) soundFX.playPlaceTile(nextFg);
         if (!noGpu) {
           spawnParticles(
             particlesRef.current,
@@ -432,7 +588,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       );
 
       if (broadcast) {
-        mpSessionRef.current?.sendTilePatch(tx, ty, nextCode);
+        mpSessionRef.current?.sendTilePatch(tx, ty, nextFg, 'fg');
         scheduleAutoSave();
       }
     },
@@ -444,16 +600,27 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const last = undoStackRef.current.pop();
     if (!last) return;
     const key = tileKey(last.x, last.y);
-    if (last.prev === null) {
-      delete tilesRef.current[key];
-      soundFX.playEraseTile();
+    if (last.layer === 'bg') {
+      if (last.prev === null) {
+        delete bgTilesRef.current[key];
+        soundFX.playEraseTile();
+      } else if (isBgTileCode(last.prev)) {
+        bgTilesRef.current[key] = last.prev;
+        if (!noGpu) tilePopTimersRef.current.set(`bg:${key}`, 1.0);
+        soundFX.playPlaceTile(last.prev);
+      }
     } else {
-      tilesRef.current[key] = last.prev;
-      if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
-      soundFX.playPlaceTile(last.prev);
+      if (last.prev === null) {
+        delete tilesRef.current[key];
+        soundFX.playEraseTile();
+      } else if (!isBgTileCode(last.prev)) {
+        tilesRef.current[key] = last.prev;
+        if (!noGpu) tilePopTimersRef.current.set(key, 1.0);
+        soundFX.playPlaceTile(last.prev);
+      }
+      recountCoins();
     }
     tileVersionRef.current += 1;
-    recountCoins();
     setLevelMeta((prev) =>
       prev.bestTimeMs == null
         ? prev
@@ -464,7 +631,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             bestTimePlayerName: null,
           }
     );
-    mpSessionRef.current?.sendTilePatch(last.x, last.y, last.prev);
+    mpSessionRef.current?.sendTilePatch(last.x, last.y, last.prev, last.layer);
     scheduleAutoSave();
   }, [noGpu, recountCoins, scheduleAutoSave]);
 
@@ -484,6 +651,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         gravX: 0,
         gravY: 1,
         finished: false,
+        failed: false,
         finishTime: 0,
       }));
     }
@@ -507,6 +675,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       gravX: 0,
       gravY: 1,
       finished: false,
+      failed: false,
       finishTime: 0,
     }));
   }, []);
@@ -560,22 +729,42 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOwner) return;
+    const nextTimeLimit = editTimeLimitEnabled
+      ? sanitizeTimeLimitSec(editTimeLimitSec) ?? 30
+      : null;
+    const nextWidth = sanitizeLevelWidth(editWidth);
+    const shrinking = nextWidth < sanitizeLevelWidth(levelMeta.width);
     setSavingSettings(true);
     try {
       await updateLevelSettings(levelMeta.id, {
         title: editTitle,
         theme: editTheme,
+        width: nextWidth,
         isPublic: editPublic,
         allowCollab: editCollab,
         requireAllCoins: editRequireAllCoins,
+        timeLimitSec: nextTimeLimit,
+        ...(shrinking ? { tiles: tilesRef.current, bgTiles: bgTilesRef.current } : {}),
       });
+      levelWidthRef.current = nextWidth;
+      if (shrinking) {
+        tilesRef.current = sanitizeTilesMap(tilesRef.current, nextWidth);
+        bgTilesRef.current = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, tilesRef.current);
+        tileVersionRef.current += 1;
+        recountCoins();
+      }
       setLevelMeta((prev) => ({
         ...prev,
         title: editTitle.trim() || prev.title,
         theme: editTheme,
+        width: nextWidth,
         isPublic: editPublic,
         allowCollab: editCollab,
         requireAllCoins: editRequireAllCoins,
+        timeLimitSec: nextTimeLimit,
+        ...(shrinking
+          ? { tiles: { ...tilesRef.current }, bgTiles: { ...bgTilesRef.current } }
+          : {}),
         bestTimeMs: null,
         bestTimePlayerId: null,
         bestTimePlayerName: null,
@@ -586,6 +775,48 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       showNotice('Could not update level settings.');
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleQuickResizeWidth = async (delta: number) => {
+    if (!isOwner || resizingWidth) return;
+    const currentWidth = sanitizeLevelWidth(levelMeta.width);
+    const nextWidth = sanitizeLevelWidth(currentWidth + delta);
+    if (nextWidth === currentWidth) return;
+    setResizingWidth(true);
+    try {
+      const { tiles: cleanedTiles, bgTiles: cleanedBgTiles } = await updateLevelWidth(
+        levelMeta.id,
+        nextWidth,
+        tilesRef.current,
+        bgTilesRef.current
+      );
+      tilesRef.current = cleanedTiles;
+      bgTilesRef.current = cleanedBgTiles;
+      tileVersionRef.current += 1;
+      levelWidthRef.current = nextWidth;
+      localDirtyRef.current = false;
+      setSaveStatus('saved');
+      recountCoins();
+      setLevelMeta((prev) => ({
+        ...prev,
+        width: nextWidth,
+        tiles: cleanedTiles,
+        bgTiles: cleanedBgTiles,
+        bestTimeMs: null,
+        bestTimePlayerId: null,
+        bestTimePlayerName: null,
+      }));
+      setEditWidth(nextWidth);
+      showNotice(
+        nextWidth > currentWidth
+          ? `Extended level length to ${nextWidth} blocks.`
+          : `Shortened level length to ${nextWidth} blocks.`
+      );
+    } catch {
+      showNotice('Could not resize level length.');
+    } finally {
+      setResizingWidth(false);
     }
   };
 
@@ -625,6 +856,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         // Apply Firestore tile snapshot when we don't have unsaved local strokes pending
         if (!localDirtyRef.current) {
           tilesRef.current = { ...updated.tiles };
+          bgTilesRef.current = { ...(updated.bgTiles ?? {}) };
           tileVersionRef.current += 1;
           recountCoins();
           if (modeRef.current === 'play') {
@@ -654,7 +886,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         if (!allowCollabRef.current && patch.byUid && patch.byUid !== ownerIdRef.current) {
           return;
         }
-        applyTileChange(patch.x, patch.y, patch.code, false);
+        applyTileChange(patch.x, patch.y, patch.code, false, patch.layer);
       },
       onSyncPlaytest: (byName) => {
         switchMode('play');
@@ -668,7 +900,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
     return () => {
       if (localDirtyRef.current && canEditRef.current) {
-        void saveLevelTiles(initialLevel.id, tilesRef.current);
+        void saveLevelTiles(
+          initialLevel.id,
+          tilesRef.current,
+          bgTilesRef.current,
+          levelWidthRef.current
+        );
       }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -802,6 +1039,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       let lastTileSig = '';
       let lastSkyColor = '';
       let lastBuildBorder = '';
+      let lastWorldW = 0;
 
       const tickNoGpu = (now: number) => {
         const rawDt = (now - lastTime) / 1000;
@@ -815,7 +1053,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
         const w = logicalW;
         const h = logicalH;
-        const worldW = LEVEL_WIDTH * TILE_SIZE;
+        const worldW = levelWidthRef.current * TILE_SIZE;
         const worldH = LEVEL_HEIGHT * TILE_SIZE;
         const cam = cameraRef.current;
         const player = playerRef.current;
@@ -849,6 +1087,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             {
               requireAllCoins: requireAllCoinsRef.current,
               totalCoins: totalCoinsRef.current,
+              timeLimitSec: timeLimitSecRef.current,
+              levelWidth: levelWidthRef.current,
             }
           );
           particlesRef.current.length = 0;
@@ -870,7 +1110,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           cam.x += (targetCamX - cam.x) * Math.min(1, dt * 8);
           cam.y += (targetCamY - cam.y) * Math.min(1, dt * 8);
 
-          if (now - lastHudSync > 120 || simEvents.goalJustReached) {
+          if (now - lastHudSync > 120 || simEvents.goalJustReached || simEvents.timeLimitExpired) {
             lastHudSync = now;
             setHud({
               runTime: player.runTime,
@@ -880,6 +1120,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               gravX: player.gravX,
               gravY: player.gravY,
               finished: player.finished,
+              failed: player.failed,
               finishTime: player.finishTime,
             });
           }
@@ -919,6 +1160,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
 
         // World camera offset via plain left/top (zero CSS transform)
+        if (worldW !== lastWorldW) {
+          worldEl.style.width = `${worldW}px`;
+          lastWorldW = worldW;
+        }
         worldEl.style.left = `${-Math.round(cam.x)}px`;
         worldEl.style.top = `${-Math.round(cam.y)}px`;
         const borderVal = modeRef.current === 'build' ? '2px solid rgba(255, 255, 255, 0.35)' : 'none';
@@ -942,6 +1187,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         if (tileSig !== lastTileSig) {
           lastTileSig = tileSig;
           renderNoGpuTilesToDom(tilesEl, tilesRef.current, {
+            bgTiles: bgTilesRef.current,
             collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
             activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
             goalLocked,
@@ -1065,9 +1311,23 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           hoverEl.style.display = 'block';
           hoverEl.style.left = `${hoverTileRef.current.x * TILE_SIZE}px`;
           hoverEl.style.top = `${hoverTileRef.current.y * TILE_SIZE}px`;
-          const isErase = selectedToolRef.current === 'erase';
-          hoverEl.style.border = isErase ? '2px solid #fb7185' : '2px solid #34d399';
-          hoverEl.style.backgroundColor = isErase ? 'rgba(244, 63, 94, 0.28)' : 'rgba(52, 211, 153, 0.22)';
+          const tool = selectedToolRef.current;
+          const hoverKey = tileKey(hoverTileRef.current.x, hoverTileRef.current.y);
+          const isErase = tool === 'erase';
+          const isBlocked =
+            !isErase &&
+            ((isBgTileCode(tool) && isTerrainTile(tilesRef.current[hoverKey])) ||
+              (!isBgTileCode(tool) && isTerrainTile(tool) && Boolean(bgTilesRef.current[hoverKey])));
+          if (isErase || isBlocked) {
+            hoverEl.style.border = '2px solid #fb7185';
+            hoverEl.style.backgroundColor = 'rgba(244, 63, 94, 0.32)';
+          } else if (isBgTileCode(tool)) {
+            hoverEl.style.border = '2px solid #38bdf8';
+            hoverEl.style.backgroundColor = 'rgba(56, 189, 248, 0.22)';
+          } else {
+            hoverEl.style.border = '2px solid #34d399';
+            hoverEl.style.backgroundColor = 'rgba(52, 211, 153, 0.22)';
+          }
         } else {
           hoverEl.style.display = 'none';
         }
@@ -1149,7 +1409,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       const w = logicalW;
       const h = logicalH;
-      const worldW = LEVEL_WIDTH * TILE_SIZE;
+      const worldW = levelWidthRef.current * TILE_SIZE;
       const worldH = LEVEL_HEIGHT * TILE_SIZE;
       const cam = cameraRef.current;
       const player = playerRef.current;
@@ -1195,6 +1455,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           {
             requireAllCoins: requireAllCoinsRef.current,
             totalCoins: totalCoinsRef.current,
+            timeLimitSec: timeLimitSecRef.current,
+            levelWidth: levelWidthRef.current,
           }
         );
         if (!lowSpec && simEvents.shakeIntensity > cam.shake) {
@@ -1221,7 +1483,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         cam.x += (targetCamX - cam.x) * Math.min(1, dt * 7.5);
         cam.y += (targetCamY - cam.y) * Math.min(1, dt * 7.5);
 
-        if (now - lastHudSync > 80 || simEvents.goalJustReached) {
+        if (now - lastHudSync > 80 || simEvents.goalJustReached || simEvents.timeLimitExpired) {
           lastHudSync = now;
           setHud({
             runTime: player.runTime,
@@ -1231,6 +1493,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             gravX: player.gravX,
             gravY: player.gravY,
             finished: player.finished,
+            failed: player.failed,
             finishTime: player.finishTime,
           });
         }
@@ -1286,13 +1549,43 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       ctx.save();
       ctx.translate(-Math.round(cam.x + shakeX), -Math.round(cam.y + shakeY));
 
+      // Compute visible tile viewport bounds
+      const minVisX = Math.max(0, Math.floor(cam.x / TILE_SIZE) - 1);
+      const maxVisX = Math.min(levelWidthRef.current - 1, Math.ceil((cam.x + w) / TILE_SIZE) + 1);
+      const minVisY = Math.max(0, Math.floor(cam.y / TILE_SIZE) - 1);
+      const maxVisY = Math.min(LEVEL_HEIGHT - 1, Math.ceil((cam.y + h) / TILE_SIZE) + 1);
+
+      // Pass 1: Draw visible Background Wall blocks behind editor grid, foreground tiles, and players
+      for (let ty = minVisY; ty <= maxVisY; ty++) {
+        for (let tx = minVisX; tx <= maxVisX; tx++) {
+          const key = tileKey(tx, ty);
+          const bgCode = bgTilesRef.current[key];
+          if (!bgCode) continue;
+
+          const pop = lowSpec ? 0 : tilePopTimersRef.current.get(`bg:${key}`);
+          if (pop && pop > 0) {
+            const scale = 1 + Math.sin(pop * Math.PI) * 0.12;
+            const cx = tx * TILE_SIZE + TILE_SIZE * 0.5;
+            const cy = ty * TILE_SIZE + TILE_SIZE * 0.5;
+            ctx.save();
+            ctx.translate(cx, cy);
+            ctx.scale(scale, scale);
+            ctx.translate(-cx, -cy);
+            drawBgTile(ctx, bgTilesRef.current, tx, ty, bgCode, { lowSpec });
+            ctx.restore();
+          } else {
+            drawBgTile(ctx, bgTilesRef.current, tx, ty, bgCode, { lowSpec });
+          }
+        }
+      }
+
       // World boundary & subtle editor grid in Build Mode
       if (modeRef.current === 'build') {
         const pal = THEME_PALETTES[themeRef.current];
         ctx.strokeStyle = pal.gridColor;
         ctx.lineWidth = 1;
         const startCol = Math.max(0, Math.floor(cam.x / TILE_SIZE));
-        const endCol = Math.min(LEVEL_WIDTH, Math.ceil((cam.x + w) / TILE_SIZE));
+        const endCol = Math.min(levelWidthRef.current, Math.ceil((cam.x + w) / TILE_SIZE));
         const startRow = Math.max(0, Math.floor(cam.y / TILE_SIZE));
         const endRow = Math.min(LEVEL_HEIGHT, Math.ceil((cam.y + h) / TILE_SIZE));
 
@@ -1313,12 +1606,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         ctx.strokeRect(0, 0, worldW, worldH);
       }
 
-      // Draw visible tiles with seamless 8-neighbor auto-tiling
-      const minVisX = Math.max(0, Math.floor(cam.x / TILE_SIZE) - 1);
-      const maxVisX = Math.min(LEVEL_WIDTH - 1, Math.ceil((cam.x + w) / TILE_SIZE) + 1);
-      const minVisY = Math.max(0, Math.floor(cam.y / TILE_SIZE) - 1);
-      const maxVisY = Math.min(LEVEL_HEIGHT - 1, Math.ceil((cam.y + h) / TILE_SIZE) + 1);
-
+      // Pass 2: Draw visible foreground tiles with seamless 8-neighbor auto-tiling
       const tileRenderOpts = {
         collectedCoins: modeRef.current === 'play' ? player.collectedCoins : undefined,
         activeCheckpointKey: modeRef.current === 'play' ? player.activeCheckpointKey : null,
@@ -1438,16 +1726,39 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const hy = hoverTileRef.current.y;
         const px = hx * TILE_SIZE;
         const py = hy * TILE_SIZE;
+        const tool = selectedToolRef.current;
+        const hoverKey = tileKey(hx, hy);
+        const isBlocked =
+          tool !== 'erase' &&
+          ((isBgTileCode(tool) && isTerrainTile(tilesRef.current[hoverKey])) ||
+            (!isBgTileCode(tool) && isTerrainTile(tool) && Boolean(bgTilesRef.current[hoverKey])));
+
         ctx.save();
-        if (selectedToolRef.current !== 'erase') {
-          ctx.globalAlpha = 0.52;
-          drawTile(ctx, tilesRef.current, hx, hy, selectedToolRef.current, elapsedTime, { lowSpec });
-          ctx.globalAlpha = 1;
-          ctx.strokeStyle = '#34d399';
-        } else {
+        if (tool === 'erase') {
           ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
           ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
           ctx.strokeStyle = '#fb7185';
+        } else if (isBlocked) {
+          ctx.fillStyle = 'rgba(244, 63, 94, 0.3)';
+          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+          ctx.strokeStyle = '#fb7185';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(px + 6, py + 6);
+          ctx.lineTo(px + TILE_SIZE - 6, py + TILE_SIZE - 6);
+          ctx.moveTo(px + TILE_SIZE - 6, py + 6);
+          ctx.lineTo(px + 6, py + TILE_SIZE - 6);
+          ctx.stroke();
+        } else if (isBgTileCode(tool)) {
+          ctx.globalAlpha = 0.65;
+          drawBgTile(ctx, bgTilesRef.current, hx, hy, tool, { lowSpec });
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = '#38bdf8';
+        } else {
+          ctx.globalAlpha = 0.52;
+          drawTile(ctx, tilesRef.current, hx, hy, tool, elapsedTime, { lowSpec });
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = '#34d399';
         }
         ctx.lineWidth = 2;
         ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
@@ -1526,7 +1837,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     const wy = sy + cameraRef.current.y;
     const tx = Math.floor(wx / TILE_SIZE);
     const ty = Math.floor(wy / TILE_SIZE);
-    if (tx < 0 || tx >= LEVEL_WIDTH || ty < 0 || ty >= LEVEL_HEIGHT) return null;
+    if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= LEVEL_HEIGHT) return null;
     return { x: tx, y: ty };
   };
 
@@ -1609,7 +1920,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     setMuted(soundFX.toggleMute());
   };
 
-  const filteredPalette = TILE_CATALOG.filter((t) => t.category === paletteTab);
+  const filteredPalette =
+    paletteTab === 'background'
+      ? BG_TILE_CATALOG
+      : TILE_CATALOG.filter((t) => t.category === paletteTab);
   const shaderLabel =
     shaderMode === 'subtle' ? 'Pixel: Subtle' : shaderMode === 'crisp' ? 'Pixel: Crisp' : 'Pixel: Off';
 
@@ -1640,7 +1954,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               position: 'absolute',
               left: '0px',
               top: '0px',
-              width: `${LEVEL_WIDTH * TILE_SIZE}px`,
+              width: `${sanitizeLevelWidth(levelMeta.width) * TILE_SIZE}px`,
               height: `${LEVEL_HEIGHT * TILE_SIZE}px`,
               pointerEvents: 'none',
             }}
@@ -1836,9 +2150,30 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             {mode === 'play' && (
               <>
                 <div className="flex items-center gap-3 px-2 text-xs font-mono-num">
-                  <span className="text-slate-200 font-semibold">
-                    {hud.runTime.toFixed(1)}s
-                  </span>
+                  {levelMeta.timeLimitSec != null && levelMeta.timeLimitSec > 0 ? (
+                    (() => {
+                      const remaining = Math.max(0, levelMeta.timeLimitSec - hud.runTime);
+                      return (
+                        <span
+                          title={`Reach the goal within ${levelMeta.timeLimitSec} seconds`}
+                          className={`inline-flex items-center gap-1 font-semibold ${
+                            remaining <= 5
+                              ? 'text-rose-400'
+                              : remaining <= 10
+                              ? 'text-amber-300'
+                              : 'text-slate-200'
+                          }`}
+                        >
+                          <Timer className="w-3.5 h-3.5" />
+                          <span>{remaining.toFixed(1)}s left</span>
+                        </span>
+                      );
+                    })()
+                  ) : (
+                    <span className="text-slate-200 font-semibold">
+                      {hud.runTime.toFixed(1)}s
+                    </span>
+                  )}
                   <span
                     title={
                       levelMeta.requireAllCoins && hud.totalCoins > 0
@@ -1922,9 +2257,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 onClick={() => {
                   setEditTitle(levelMeta.title);
                   setEditTheme(levelMeta.theme);
+                  setEditWidth(sanitizeLevelWidth(levelMeta.width));
                   setEditPublic(levelMeta.isPublic);
                   setEditCollab(levelMeta.allowCollab);
                   setEditRequireAllCoins(Boolean(levelMeta.requireAllCoins));
+                  setEditTimeLimitEnabled(
+                    levelMeta.timeLimitSec != null && levelMeta.timeLimitSec > 0
+                  );
+                  setEditTimeLimitSec(String(levelMeta.timeLimitSec ?? 30));
                   setShowSettingsModal(true);
                 }}
                 title="Level settings"
@@ -1949,12 +2289,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             <div className="pointer-events-auto max-w-full bg-slate-950/95 border border-slate-800 rounded-2xl p-2 shadow-2xl flex flex-col gap-2">
               <div className="flex items-center justify-between gap-4 px-1">
                 <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg">
-                  {(['terrain', 'gravity', 'interactive'] as const).map((cat) => (
+                  {(['terrain', 'gravity', 'interactive', 'background'] as const).map((cat) => (
                     <button
                       key={cat}
                       type="button"
                       onClick={() => setPaletteTab(cat)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold capitalize transition-colors whitespace-nowrap cursor-pointer ${
                         paletteTab === cat
                           ? 'bg-slate-800 text-white'
                           : 'text-slate-400 hover:text-slate-200'
@@ -1975,7 +2315,35 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   <span>Tab Play</span>
                 </div>
 
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1.5">
+                  {isOwner && (
+                    <div
+                      className="flex items-center rounded-lg bg-slate-900 border border-slate-800 overflow-hidden"
+                      title="Shorten or extend level length (width in blocks)"
+                    >
+                      <button
+                        type="button"
+                        disabled={resizingWidth || levelMeta.width <= MIN_LEVEL_WIDTH}
+                        onClick={() => void handleQuickResizeWidth(-16)}
+                        title="Shorten level by 16 blocks"
+                        className="px-1.5 py-1 text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 transition-colors cursor-pointer"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="px-2 py-1 text-[11px] font-mono-num font-semibold text-emerald-300 border-x border-slate-800 whitespace-nowrap">
+                        {levelMeta.width}w
+                      </span>
+                      <button
+                        type="button"
+                        disabled={resizingWidth || levelMeta.width >= MAX_LEVEL_WIDTH}
+                        onClick={() => void handleQuickResizeWidth(16)}
+                        title="Extend level by 16 blocks"
+                        className="px-1.5 py-1 text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={handleUndo}
@@ -2028,7 +2396,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           ) : (
             <div className="pointer-events-auto flex items-center gap-3 bg-slate-950/90 border border-slate-800 rounded-xl px-3 py-1.5 shadow-lg">
               <span className="hidden sm:inline text-[11px] text-slate-400 font-mono-num">
-                WASD Move · Space Jump · R Restart{canEdit ? ' · Tab Build' : ''}
+                WASD Move · S/↓ Drop · Space Jump · R Restart{canEdit ? ' · Tab Build' : ''}
               </span>
               <div className="hidden sm:block h-3.5 w-px bg-slate-800" />
               <div className="flex items-center gap-1">
@@ -2127,10 +2495,63 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         </div>
       )}
 
+      {/* Time Limit Expired ("You Lose") Modal */}
+      {mode === 'play' && hud.failed && !hud.finished && (
+        <div className="fixed inset-0 z-40 bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-rose-500/50 p-6 text-center space-y-5 shadow-2xl">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center justify-center w-11 h-11 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-400 mx-auto">
+                <Timer className="w-6 h-6" />
+              </div>
+              <h2 className="font-display text-2xl font-extrabold text-white">You Lose</h2>
+              <p className="text-xs text-slate-300">
+                Time&apos;s up! You didn&apos;t reach the goal within{' '}
+                <span className="font-mono-num font-semibold text-rose-300">
+                  {levelMeta.timeLimitSec}s
+                </span>
+                .
+              </p>
+              <p className="text-[11px] text-slate-500">{levelMeta.title}</p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 py-3 border-y border-slate-800 font-mono-num">
+              <div>
+                <div className="text-[11px] text-slate-400">Coins</div>
+                <div className="text-lg font-bold text-amber-300">
+                  {hud.coins}/{hud.totalCoins}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">Falls</div>
+                <div className="text-lg font-bold text-slate-200">{hud.deaths}</div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleRestartRun}
+                className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-sm font-bold transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={onExitLobby}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                Main Menu
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Owner Level Settings Modal */}
       {showSettingsModal && isOwner && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
             <div className="flex items-center justify-between">
               <h2 className="font-display text-lg font-bold text-white">Level Settings</h2>
               <button
@@ -2173,6 +2594,62 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-white">Level Length (Width)</div>
+                    <div className="text-[11px] text-slate-400">
+                      Extend or shorten how far your level stretches ({MIN_LEVEL_WIDTH}–{MAX_LEVEL_WIDTH} blocks)
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={MIN_LEVEL_WIDTH}
+                      max={MAX_LEVEL_WIDTH}
+                      value={editWidth}
+                      onChange={(e) => setEditWidth(Number(e.target.value))}
+                      className="w-20 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-sm font-mono-num text-white text-right focus:outline-none focus:border-emerald-400"
+                    />
+                    <span className="text-xs font-mono-num text-slate-400">w</span>
+                  </div>
+                </div>
+
+                <input
+                  type="range"
+                  min={MIN_LEVEL_WIDTH}
+                  max={MAX_LEVEL_WIDTH}
+                  step={8}
+                  value={sanitizeLevelWidth(editWidth)}
+                  onChange={(e) => setEditWidth(Number(e.target.value))}
+                  className="w-full accent-emerald-400 cursor-pointer"
+                />
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {LEVEL_LENGTH_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setEditWidth(preset)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-mono-num font-semibold border transition-colors cursor-pointer ${
+                        sanitizeLevelWidth(editWidth) === preset
+                          ? 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      {preset}w
+                    </button>
+                  ))}
+                </div>
+
+                {sanitizeLevelWidth(editWidth) < sanitizeLevelWidth(levelMeta.width) && (
+                  <p className="text-[11px] text-amber-300">
+                    Shortening the level will trim any blocks placed beyond column{' '}
+                    {sanitizeLevelWidth(editWidth)}.
+                  </p>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -2221,6 +2698,58 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                     </div>
                   </div>
                 </label>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5">
+                  <label className="flex items-center gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editTimeLimitEnabled}
+                      onChange={(e) => setEditTimeLimitEnabled(e.target.checked)}
+                      className="accent-rose-400 w-4 h-4"
+                    />
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        Time Limit (Reach Goal Before Time Runs Out)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Players lose if they do not finish within the set time
+                      </div>
+                    </div>
+                  </label>
+
+                  {editTimeLimitEnabled && (
+                    <div className="pl-6 space-y-2">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={5}
+                          max={3600}
+                          required
+                          value={editTimeLimitSec}
+                          onChange={(e) => setEditTimeLimitSec(e.target.value)}
+                          className="w-24 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-sm font-mono-num text-white focus:outline-none focus:border-rose-400"
+                        />
+                        <span className="text-xs text-slate-400">seconds (5–3600)</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {[15, 30, 60, 120].map((sec) => (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => setEditTimeLimitSec(String(sec))}
+                            className={`px-2 py-1 rounded-md text-[11px] font-mono-num font-semibold border transition-colors cursor-pointer ${
+                              Number(editTimeLimitSec) === sec
+                                ? 'bg-rose-500/20 border-rose-400 text-rose-200'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            {sec}s
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">

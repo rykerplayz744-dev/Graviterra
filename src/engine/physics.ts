@@ -36,6 +36,7 @@ export interface LocalPlayer {
   coyoteTimer: number;
   jumpBufferTimer: number;
   gravCooldown: number;
+  dropThroughTimer: number;
   squashX: number;
   squashY: number;
   runCycle: number;
@@ -49,6 +50,7 @@ export interface LocalPlayer {
   coinsCount: number;
   deaths: number;
   finished: boolean;
+  failed: boolean;
   finishTime: number;
   runTime: number;
   hitstopTimer: number;
@@ -69,6 +71,7 @@ export interface SimulationEvents {
   shakeIntensity: number;
   goalJustReached: boolean;
   goalLockedTouched: boolean;
+  timeLimitExpired: boolean;
 }
 
 const GRAVITY_ACCEL = 1180;
@@ -109,6 +112,7 @@ export function createLocalPlayer(tiles: Record<string, TileCode>): LocalPlayer 
     coyoteTimer: 0,
     jumpBufferTimer: 0,
     gravCooldown: 0,
+    dropThroughTimer: 0,
     squashX: 1,
     squashY: 1,
     runCycle: 0,
@@ -122,6 +126,7 @@ export function createLocalPlayer(tiles: Record<string, TileCode>): LocalPlayer 
     coinsCount: 0,
     deaths: 0,
     finished: false,
+    failed: false,
     finishTime: 0,
     runTime: 0,
     hitstopTimer: 0,
@@ -145,6 +150,7 @@ export function resetPlayerToStart(player: LocalPlayer, tiles: Record<string, Ti
   player.coyoteTimer = 0;
   player.jumpBufferTimer = 0;
   player.gravCooldown = 0;
+  player.dropThroughTimer = 0;
   player.squashX = 1;
   player.squashY = 1;
   player.respawnX = spawn.x;
@@ -156,6 +162,7 @@ export function resetPlayerToStart(player: LocalPlayer, tiles: Record<string, Ti
   player.coinsCount = 0;
   player.deaths = 0;
   player.finished = false;
+  player.failed = false;
   player.finishTime = 0;
   player.runTime = 0;
   player.hitstopTimer = 0;
@@ -217,6 +224,7 @@ function respawnAtCheckpoint(player: LocalPlayer, particles: Particle[]) {
   player.grounded = false;
   player.coyoteTimer = 0;
   player.jumpBufferTimer = 0;
+  player.dropThroughTimer = 0;
   player.hitstopTimer = 0.055;
   player.hurtFlashTimer = 0.22;
   player.scarfTrail = Array.from({ length: 6 }, () => ({ x: player.x, y: player.y }));
@@ -237,12 +245,15 @@ export function stepPlayerPhysics(
   options?: {
     requireAllCoins?: boolean;
     totalCoins?: number;
+    timeLimitSec?: number | null;
+    levelWidth?: number;
   }
 ): SimulationEvents {
   const events: SimulationEvents = {
     shakeIntensity: 0,
     goalJustReached: false,
     goalLockedTouched: false,
+    timeLimitExpired: false,
   };
 
   // Update spring bounce visual timers
@@ -271,19 +282,37 @@ export function stepPlayerPhysics(
 
   if (player.hurtFlashTimer > 0) player.hurtFlashTimer = Math.max(0, player.hurtFlashTimer - dt);
   if (player.gravCooldown > 0) player.gravCooldown = Math.max(0, player.gravCooldown - dt);
+  if (player.dropThroughTimer > 0) player.dropThroughTimer = Math.max(0, player.dropThroughTimer - dt);
 
   if (player.hitstopTimer > 0) {
     player.hitstopTimer = Math.max(0, player.hitstopTimer - dt);
     return events;
   }
 
-  if (player.finished) {
+  if (player.finished || player.failed) {
     player.vx *= 0.85;
     player.vy *= 0.85;
     return events;
   }
 
   player.runTime += dt;
+
+  // Enforce optional level time limit
+  if (
+    options?.timeLimitSec != null &&
+    options.timeLimitSec > 0 &&
+    player.runTime >= options.timeLimitSec
+  ) {
+    player.runTime = options.timeLimitSec;
+    player.failed = true;
+    player.vx = 0;
+    player.vy = 0;
+    player.hurtFlashTimer = 0.3;
+    events.timeLimitExpired = true;
+    events.shakeIntensity = 7;
+    soundFX.playHurt();
+    return events;
+  }
 
   // Determine intuitive lateral movement axis & jump input relative to current gravity!
   const isVerticalGrav = player.gravY !== 0;
@@ -299,6 +328,10 @@ export function stepPlayerPhysics(
       jumpHeld = true;
     } else if (player.gravY === -1 && (input.down || input.up)) {
       jumpHeld = true;
+    }
+    // Pressing Down or S in normal downward gravity drops through semisolid bridges
+    if (player.gravX === 0 && player.gravY === 1 && input.down) {
+      player.dropThroughTimer = 0.18;
     }
   } else {
     // Sideways wall gravity (Left or Right): W/S runs Up/Down along the wall!
@@ -436,7 +469,7 @@ export function stepPlayerPhysics(
   }
 
   // Out-of-bounds void check (all 4 directions since gravity can pull anywhere!)
-  const maxW = LEVEL_WIDTH * TILE_SIZE;
+  const maxW = (options?.levelWidth ?? LEVEL_WIDTH) * TILE_SIZE;
   const maxH = LEVEL_HEIGHT * TILE_SIZE;
   if (
     player.x < -TILE_SIZE * 2 ||
@@ -670,8 +703,13 @@ function resolveAxisY(player: LocalPlayer, tiles: Record<string, TileCode>, prev
       const tileBottom = tileTop + TILE_SIZE;
 
       if (semi) {
-        // Semisolid bridge only blocks when landing from above in downward gravity
-        if (player.gravY === 1 && player.vy >= 0 && prevY + player.halfH <= tileTop + 6) {
+        // Semisolid bridge blocks landing from above in downward gravity unless player is dropping through with Down/S
+        if (
+          player.gravY === 1 &&
+          player.dropThroughTimer <= 0 &&
+          player.vy >= 0 &&
+          prevY + player.halfH <= tileTop + 6
+        ) {
           player.y = tileTop - player.halfH;
           player.vy = 0;
           player.grounded = true;

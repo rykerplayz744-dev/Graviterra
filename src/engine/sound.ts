@@ -1,4 +1,4 @@
-import { TileCode } from '../types/game';
+import { AnyTileCode } from '../types/game';
 
 class SoundSynth {
   private ctx: AudioContext | null = null;
@@ -114,8 +114,8 @@ class SoundSynth {
     });
   }
 
-  public playPlaceTile(code: TileCode) {
-    const pitchMap: Record<TileCode, number> = {
+  public playPlaceTile(code: AnyTileCode) {
+    const pitchMap: Record<AnyTileCode, number> = {
       g: 392,
       s: 311,
       p: 440,
@@ -130,6 +130,12 @@ class SoundSynth {
       ch: 698,
       st: 466,
       go: 880,
+      bg_s: 220,
+      bg_w: 247,
+      bg_b: 208,
+      bg_d: 196,
+      bg_i: 294,
+      bg_l: 277,
     };
     const f = pitchMap[code] || 440;
     this.tone(f * 0.9, f * 1.08, 0.065, 'triangle', 0.08);

@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { signOut } from 'firebase/auth';
 import {
   AVATAR_COLORS,
+  LEVEL_WIDTH,
   LevelRecord,
   LevelTheme,
+  MAX_LEVEL_WIDTH,
+  MIN_LEVEL_WIDTH,
   PlayerProfile,
   formatClearTime,
 } from '../types/game';
@@ -15,6 +18,8 @@ import {
   fetchMyLevels,
   fetchPublicLevels,
   getLevelById,
+  sanitizeLevelWidth,
+  sanitizeTimeLimitSec,
   setLevelAllowCollab,
   updatePlayerProfile,
 } from '../lib/levelService';
@@ -32,6 +37,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Timer,
   Trash2,
   Trophy,
   Unlock,
@@ -54,6 +60,14 @@ const THEME_LABELS: Record<LevelTheme, string> = {
   twilight: 'Starlit Twilight',
   alpine: 'Alpine Peaks',
 };
+
+const LEVEL_LENGTH_OPTIONS: Array<{ width: number; label: string }> = [
+  { width: 32, label: 'Short (32w)' },
+  { width: 64, label: 'Standard (64w)' },
+  { width: 128, label: 'Long (128w)' },
+  { width: 192, label: 'Huge (192w)' },
+  { width: 256, label: 'Epic (256w)' },
+];
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   profile,
@@ -78,10 +92,13 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTitle, setNewTitle] = useState('Skyline Gravity Run');
   const [newTheme, setNewTheme] = useState<LevelTheme>('meadow');
+  const [newWidth, setNewWidth] = useState<number>(LEVEL_WIDTH);
   const [newTemplateId, setNewTemplateId] = useState<string>(LEVEL_TEMPLATES[0].id);
   const [newIsPublic, setNewIsPublic] = useState(true);
   const [newAllowCollab, setNewAllowCollab] = useState(true);
   const [newRequireAllCoins, setNewRequireAllCoins] = useState(false);
+  const [newTimeLimitEnabled, setNewTimeLimitEnabled] = useState(false);
+  const [newTimeLimitSec, setNewTimeLimitSec] = useState('30');
   const [creating, setCreating] = useState(false);
 
   // Profile modal state
@@ -140,9 +157,13 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         owner: profile,
         title: newTitle,
         theme: newTheme,
+        width: sanitizeLevelWidth(newWidth),
         isPublic: newIsPublic,
         allowCollab: newAllowCollab,
         requireAllCoins: newRequireAllCoins,
+        timeLimitSec: newTimeLimitEnabled
+          ? sanitizeTimeLimitSec(newTimeLimitSec) ?? 30
+          : null,
         tiles: tpl.createTiles(),
       });
       onProfileUpdate({
@@ -414,7 +435,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {displayedLevels.map((lvl) => {
                 const onlineCount = roomCounts[lvl.id] || 0;
-                const tileCount = Object.keys(lvl.tiles).length;
+                const tileCount =
+                  Object.keys(lvl.tiles).length + Object.keys(lvl.bgTiles ?? {}).length;
                 const isOwner = lvl.ownerId === profile.uid;
                 const canEdit = isOwner || (lvl.isPublic && lvl.allowCollab);
 
@@ -427,7 +449,12 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                       onClick={() => onOpenLevel(lvl, true)}
                       className="relative cursor-pointer overflow-hidden border-b border-slate-800"
                     >
-                      <LevelThumbnail tiles={lvl.tiles} theme={lvl.theme} perfMode={perfMode} />
+                      <LevelThumbnail
+                        tiles={lvl.tiles}
+                        bgTiles={lvl.bgTiles}
+                        theme={lvl.theme}
+                        perfMode={perfMode}
+                      />
                       <div className="absolute inset-0 bg-slate-950/0 group-hover:bg-slate-950/25 transition-colors flex items-center justify-center">
                         <span className="opacity-0 group-hover:opacity-100 transition-opacity px-3.5 py-1.5 rounded-lg bg-slate-950/90 text-white text-xs font-semibold flex items-center gap-1.5">
                           <Play className="w-3.5 h-3.5 fill-current text-emerald-400" />
@@ -454,6 +481,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                           <span aria-hidden="true">·</span>
                           <span>{THEME_LABELS[lvl.theme]}</span>
                           <span aria-hidden="true">·</span>
+                          <span>{lvl.width}w</span>
+                          <span aria-hidden="true">·</span>
                           <span>{tileCount} blocks</span>
                           <span aria-hidden="true">·</span>
                           <span>{lvl.allowCollab ? 'Others can edit' : 'Creator edit only'}</span>
@@ -463,6 +492,15 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                               <span className="inline-flex items-center gap-1 text-amber-300">
                                 <Coins className="w-3 h-3" />
                                 All coins
+                              </span>
+                            </>
+                          )}
+                          {lvl.timeLimitSec != null && lvl.timeLimitSec > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="inline-flex items-center gap-1 text-rose-300">
+                                <Timer className="w-3 h-3" />
+                                {lvl.timeLimitSec}s limit
                               </span>
                             </>
                           )}
@@ -568,7 +606,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       {/* Create Level Modal */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
             <div className="flex items-center justify-between">
               <h2 className="font-display text-xl font-bold text-white">Create New Level</h2>
               <button
@@ -639,6 +677,33 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                 </div>
               </div>
 
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-slate-300">
+                    Level Length ({MIN_LEVEL_WIDTH}–{MAX_LEVEL_WIDTH} blocks)
+                  </label>
+                  <span className="text-xs font-mono-num text-emerald-300">
+                    {sanitizeLevelWidth(newWidth)}w
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {LEVEL_LENGTH_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.width}
+                      type="button"
+                      onClick={() => setNewWidth(opt.width)}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                        sanitizeLevelWidth(newWidth) === opt.width
+                          ? 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="space-y-2.5 pt-1">
                 <div className="flex flex-col sm:flex-row gap-3">
                   <label className="flex-1 flex items-center gap-2.5 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
@@ -686,6 +751,53 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                     </div>
                   </div>
                 </label>
+
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5">
+                  <label className="flex items-center gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newTimeLimitEnabled}
+                      onChange={(e) => setNewTimeLimitEnabled(e.target.checked)}
+                      className="accent-rose-400 w-4 h-4"
+                    />
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        Time Limit (Reach Goal Before Time Runs Out)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Players lose if they do not finish within the set time
+                      </div>
+                    </div>
+                  </label>
+                  {newTimeLimitEnabled && (
+                    <div className="pl-6 flex items-center gap-2 flex-wrap">
+                      <input
+                        type="number"
+                        min={5}
+                        max={3600}
+                        required
+                        value={newTimeLimitSec}
+                        onChange={(e) => setNewTimeLimitSec(e.target.value)}
+                        className="w-24 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-sm font-mono-num text-white focus:outline-none focus:border-rose-400"
+                      />
+                      <span className="text-xs text-slate-400">seconds</span>
+                      {[15, 30, 60, 120].map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => setNewTimeLimitSec(String(sec))}
+                          className={`px-2 py-1 rounded-md text-[11px] font-mono-num font-semibold border transition-colors cursor-pointer ${
+                            Number(newTimeLimitSec) === sec
+                              ? 'bg-rose-500/20 border-rose-400 text-rose-200'
+                              : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          {sec}s
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-2">

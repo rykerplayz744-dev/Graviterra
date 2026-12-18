@@ -1,7 +1,9 @@
 export const TILE_SIZE = 32;
 export const LEVEL_WIDTH = 64;
+export const MIN_LEVEL_WIDTH = 24;
+export const MAX_LEVEL_WIDTH = 256;
 export const LEVEL_HEIGHT = 32;
-export const MAX_TILES_PER_LEVEL = 1600;
+export const MAX_TILES_PER_LEVEL = 4500;
 
 export type TileCode =
   | 'g'  // Auto-tiling Grass Turf
@@ -19,7 +21,17 @@ export type TileCode =
   | 'st' // Player Spawn
   | 'go'; // Goal Portal
 
-export type EditorTool = TileCode | 'erase';
+export type BgTileCode =
+  | 'bg_s' // Recessed Carved Stone Wall
+  | 'bg_w' // Recessed Timber Planks Wall
+  | 'bg_b' // Recessed Castle Brick Wall
+  | 'bg_i' // Recessed Frost Crystal Wall
+  | 'bg_d' // Recessed Cavern Soil Wall
+  | 'bg_l'; // Recessed Arched Lattice Window
+
+export type AnyTileCode = TileCode | BgTileCode;
+
+export type EditorTool = AnyTileCode | 'erase';
 
 export type LevelTheme = 'meadow' | 'sunset' | 'twilight' | 'alpine';
 
@@ -36,6 +48,15 @@ export interface TileMeta {
   semisolid?: boolean;
   connects: boolean;
   connectGroup?: string;
+  accentColor: string;
+  description: string;
+}
+
+export interface BgTileMeta {
+  code: BgTileCode;
+  name: string;
+  shortLabel: string;
+  category: 'background';
   accentColor: string;
   description: string;
 }
@@ -192,7 +213,59 @@ export const TILE_CATALOG: TileMeta[] = [
   },
 ];
 
+export const BG_TILE_CATALOG: BgTileMeta[] = [
+  {
+    code: 'bg_s',
+    name: 'Stone Wall',
+    shortLabel: 'Stone Wall',
+    category: 'background',
+    accentColor: '#334155',
+    description: 'Recessed temple stone background wall (non-solid)',
+  },
+  {
+    code: 'bg_w',
+    name: 'Timber Wall',
+    shortLabel: 'Wood Wall',
+    category: 'background',
+    accentColor: '#78350f',
+    description: 'Dark paneled wood cabin background wall (non-solid)',
+  },
+  {
+    code: 'bg_b',
+    name: 'Brick Wall',
+    shortLabel: 'Brick Wall',
+    category: 'background',
+    accentColor: '#7f1d1d',
+    description: 'Recessed fortress brick background wall (non-solid)',
+  },
+  {
+    code: 'bg_d',
+    name: 'Cavern Soil',
+    shortLabel: 'Dirt Wall',
+    category: 'background',
+    accentColor: '#451a03',
+    description: 'Deep underground earth background wall (non-solid)',
+  },
+  {
+    code: 'bg_i',
+    name: 'Frost Wall',
+    shortLabel: 'Ice Wall',
+    category: 'background',
+    accentColor: '#0c4a6e',
+    description: 'Dim crystalline ice cavern background wall (non-solid)',
+  },
+  {
+    code: 'bg_l',
+    name: 'Window Grate',
+    shortLabel: 'Window',
+    category: 'background',
+    accentColor: '#475569',
+    description: 'Open lattice window frame with sky peeking through',
+  },
+];
+
 export const VALID_TILE_CODES = new Set<string>(TILE_CATALOG.map((t) => t.code));
+export const VALID_BG_TILE_CODES = new Set<string>(BG_TILE_CATALOG.map((t) => t.code));
 
 export const TILE_META_BY_CODE: Record<TileCode, TileMeta> = TILE_CATALOG.reduce(
   (acc, item) => {
@@ -201,6 +274,29 @@ export const TILE_META_BY_CODE: Record<TileCode, TileMeta> = TILE_CATALOG.reduce
   },
   {} as Record<TileCode, TileMeta>
 );
+
+export const BG_TILE_META_BY_CODE: Record<BgTileCode, BgTileMeta> = BG_TILE_CATALOG.reduce(
+  (acc, item) => {
+    acc[item.code] = item;
+    return acc;
+  },
+  {} as Record<BgTileCode, BgTileMeta>
+);
+
+export function isBgTileCode(code: string | null | undefined): code is BgTileCode {
+  return typeof code === 'string' && VALID_BG_TILE_CODES.has(code);
+}
+
+export function isTerrainTile(code: TileCode | null | undefined): boolean {
+  if (!code) return false;
+  return TILE_META_BY_CODE[code]?.category === 'terrain';
+}
+
+export function canOverlayBackground(code: TileCode | null | undefined): boolean {
+  if (!code) return false;
+  const cat = TILE_META_BY_CODE[code]?.category;
+  return cat === 'gravity' || cat === 'interactive';
+}
 
 export function isSolidTile(code: TileCode | undefined): boolean {
   if (!code) return false;
@@ -220,13 +316,17 @@ export function tileKey(x: number, y: number): string {
   return `${x}_${y}`;
 }
 
-export function parseTileKey(key: string): { x: number; y: number } | null {
+export function parseTileKey(
+  key: string,
+  maxWidth = MAX_LEVEL_WIDTH,
+  maxHeight = LEVEL_HEIGHT
+): { x: number; y: number } | null {
   const parts = key.split('_');
   if (parts.length !== 2) return null;
   const x = Number(parts[0]);
   const y = Number(parts[1]);
   if (!Number.isInteger(x) || !Number.isInteger(y)) return null;
-  if (x < 0 || x >= LEVEL_WIDTH || y < 0 || y >= LEVEL_HEIGHT) return null;
+  if (x < 0 || x >= maxWidth || y < 0 || y >= maxHeight) return null;
   return { x, y };
 }
 
@@ -248,7 +348,9 @@ export interface LevelRecord {
   isPublic: boolean;
   allowCollab: boolean;
   requireAllCoins?: boolean;
+  timeLimitSec?: number | null;
   tiles: Record<string, TileCode>;
+  bgTiles: Record<string, BgTileCode>;
   playCount: number;
   bestTimeMs?: number | null;
   bestTimePlayerId?: string | null;
@@ -293,7 +395,8 @@ export interface RemotePlayer {
 export interface TilePatch {
   x: number;
   y: number;
-  code: TileCode | null;
+  code: AnyTileCode | null;
+  layer: 'fg' | 'bg';
   byUid: string;
   byName: string;
 }

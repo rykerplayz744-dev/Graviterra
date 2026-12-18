@@ -1,24 +1,27 @@
 import React, { useEffect, useRef } from 'react';
 import {
+  BgTileCode,
   LEVEL_HEIGHT,
-  LEVEL_WIDTH,
+  MAX_LEVEL_WIDTH,
   LevelTheme,
   TILE_SIZE,
   TileCode,
   parseTileKey,
 } from '../types/game';
-import { drawParallaxBackdrop, drawTile } from '../engine/autotile';
+import { drawBgTile, drawParallaxBackdrop, drawTile } from '../engine/autotile';
 import { NO_GPU_SKY_COLORS } from '../engine/noGpuDom';
 import { PerfMode } from '../lib/preferences';
 
 interface LevelThumbnailProps {
   tiles: Record<string, TileCode>;
+  bgTiles?: Record<string, BgTileCode>;
   theme: LevelTheme;
   perfMode?: PerfMode;
 }
 
 export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({
   tiles,
+  bgTiles = {},
   theme,
   perfMode = 'standard',
 }) => {
@@ -37,12 +40,13 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    let minX = LEVEL_WIDTH;
+    let minX = MAX_LEVEL_WIDTH;
     let maxX = 0;
     let minY = LEVEL_HEIGHT;
     let maxY = 0;
     const entries = Object.entries(tiles);
-    for (const [k] of entries) {
+    const bgEntries = Object.entries(bgTiles);
+    for (const [k] of [...bgEntries, ...entries]) {
       const pos = parseTileKey(k);
       if (!pos) continue;
       if (pos.x < minX) minX = pos.x;
@@ -53,7 +57,7 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({
 
     drawParallaxBackdrop(ctx, w, h, 80, 40, theme, 1.2, lowSpec);
 
-    if (entries.length === 0) return;
+    if (entries.length === 0 && bgEntries.length === 0) return;
 
     const spanCols = Math.max(18, maxX - minX + 4);
     const spanRows = Math.max(10, maxY - minY + 4);
@@ -66,6 +70,12 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({
     ctx.translate(w * 0.5 - worldCenterX * scale, h * 0.5 - worldCenterY * scale);
     ctx.scale(scale, scale);
 
+    for (const [key, code] of bgEntries) {
+      const pos = parseTileKey(key);
+      if (!pos) continue;
+      drawBgTile(ctx, bgTiles, pos.x, pos.y, code, { lowSpec });
+    }
+
     for (const [key, code] of entries) {
       const pos = parseTileKey(key);
       if (!pos) continue;
@@ -73,10 +83,10 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({
     }
 
     ctx.restore();
-  }, [tiles, theme, lowSpec, noGpu]);
+  }, [tiles, bgTiles, theme, lowSpec, noGpu]);
 
   if (noGpu) {
-    const count = Object.keys(tiles).length;
+    const count = Object.keys(tiles).length + Object.keys(bgTiles).length;
     const gravCount = Object.values(tiles).filter(
       (c) => c === 'gu' || c === 'gd' || c === 'gl' || c === 'gr'
     ).length;

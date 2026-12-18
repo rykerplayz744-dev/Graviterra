@@ -1,9 +1,9 @@
 import {
+  AnyTileCode,
   EditorTool,
   PlayerProfile,
   PlayMode,
   RemotePlayer,
-  TileCode,
   TilePatch,
 } from '../types/game';
 import {
@@ -115,13 +115,14 @@ export class MultiplayerSession {
           }
           this.callbacks.onPlayersChange(new Map(this.players));
           const patches = Array.isArray(msg.patches)
-            ? (msg.patches as Array<{ x: number; y: number; code: TileCode | null }>)
+            ? (msg.patches as Array<{ x: number; y: number; code: AnyTileCode | null; layer?: 'fg' | 'bg' }>)
             : [];
           for (const patch of patches) {
             this.callbacks.onTilePatch({
               x: patch.x,
               y: patch.y,
               code: patch.code,
+              layer: patch.layer === 'bg' ? 'bg' : 'fg',
               byUid: 'server',
               byName: 'Room',
             });
@@ -156,7 +157,8 @@ export class MultiplayerSession {
             this.callbacks.onTilePatch({
               x: msg.x,
               y: msg.y,
-              code: (msg.code as TileCode | null) ?? null,
+              code: (msg.code as AnyTileCode | null) ?? null,
+              layer: msg.layer === 'bg' ? 'bg' : 'fg',
               byUid: typeof msg.byUid === 'string' ? msg.byUid : '',
               byName: typeof msg.byName === 'string' ? msg.byName : 'Collaborator',
             });
@@ -309,7 +311,7 @@ export class MultiplayerSession {
     }
   }
 
-  public sendTilePatch(x: number, y: number, code: TileCode | null) {
+  public sendTilePatch(x: number, y: number, code: AnyTileCode | null, layer: 'fg' | 'bg' = 'fg') {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
         JSON.stringify({
@@ -317,6 +319,7 @@ export class MultiplayerSession {
           x,
           y,
           code,
+          layer,
         })
       );
     }

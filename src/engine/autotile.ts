@@ -1,4 +1,5 @@
 import {
+  BgTileCode,
   LevelTheme,
   TILE_SIZE,
   TileCode,
@@ -1095,6 +1096,193 @@ export function drawTile(
       drawGoalTile(ctx, tx, ty, time, Boolean(options?.goalLocked));
       break;
   }
+}
+
+function getBgNeighborMask(
+  bgTiles: Record<string, BgTileCode>,
+  tx: number,
+  ty: number
+): NeighborMask {
+  const hasAny = (x: number, y: number) => Boolean(bgTiles[tileKey(x, y)]);
+  return {
+    n: hasAny(tx, ty - 1),
+    s: hasAny(tx, ty + 1),
+    e: hasAny(tx + 1, ty),
+    w: hasAny(tx - 1, ty),
+    ne: hasAny(tx + 1, ty - 1),
+    nw: hasAny(tx - 1, ty - 1),
+    se: hasAny(tx + 1, ty + 1),
+    sw: hasAny(tx - 1, ty + 1),
+  };
+}
+
+/**
+ * Seamless auto-tiling background wall blocks drawn behind foreground tiles and players.
+ * Shaded deeper with subtle recessed borders so foreground terrain, gravity fields,
+ * interactive objects, and characters read crisply on top.
+ */
+export function drawBgTile(
+  ctx: CanvasRenderingContext2D,
+  bgTiles: Record<string, BgTileCode>,
+  tx: number,
+  ty: number,
+  code: BgTileCode,
+  options?: { lowSpec?: boolean }
+) {
+  const s = TILE_SIZE;
+  const x = tx * s;
+  const y = ty * s;
+  const m = getBgNeighborMask(bgTiles, tx, ty);
+  const lowSpec = Boolean(options?.lowSpec);
+
+  if (code === 'bg_l') {
+    // Open lattice window grate with sky peeking through
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+    ctx.fillRect(x, y, s, s);
+
+    // Recessed lattice cross-bars
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(x + s * 0.5 - 1.5, y, 3, s);
+    ctx.fillRect(x, y + s * 0.5 - 1.5, s, 3);
+    if (!lowSpec) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.25)';
+      ctx.fillRect(x + s * 0.5 - 1.5, y, 1, s);
+      ctx.fillRect(x, y + s * 0.5 - 1.5, s, 1);
+    }
+
+    // Outer frame sill on exposed edges
+    ctx.fillStyle = '#1e293b';
+    if (!m.n) ctx.fillRect(x, y, s, 3);
+    if (!m.s) ctx.fillRect(x, y + s - 3, s, 3);
+    if (!m.w) ctx.fillRect(x, y, 3, s);
+    if (!m.e) ctx.fillRect(x + s - 3, y, 3, s);
+    ctx.restore();
+    return;
+  }
+
+  if (lowSpec) {
+    const flatPalette: Record<Exclude<BgTileCode, 'bg_l'>, { fill: string; edge: string }> = {
+      bg_s: { fill: '#283345', edge: '#18202c' },
+      bg_w: { fill: '#4a2810', edge: '#2d1607' },
+      bg_b: { fill: '#572228', edge: '#361317' },
+      bg_d: { fill: '#3b2010', edge: '#241208' },
+      bg_i: { fill: '#0e3f63', edge: '#072740' },
+    };
+    const pal = flatPalette[code];
+    ctx.fillStyle = pal.fill;
+    ctx.fillRect(x, y, s, s);
+    ctx.fillStyle = pal.edge;
+    if (!m.n) ctx.fillRect(x, y, s, 3);
+    if (!m.s) ctx.fillRect(x, y + s - 3, s, 3);
+    if (!m.w) ctx.fillRect(x, y, 3, s);
+    if (!m.e) ctx.fillRect(x + s - 3, y, 3, s);
+    return;
+  }
+
+  const seed = hash2D(tx + 31, ty + 17);
+  const r = 4;
+  const rTL = !m.n && !m.w ? r : 0;
+  const rTR = !m.n && !m.e ? r : 0;
+  const rBR = !m.s && !m.e ? r : 0;
+  const rBL = !m.s && !m.w ? r : 0;
+
+  ctx.save();
+  traceRoundedTilePath(ctx, x, y, s, rTL, rTR, rBR, rBL);
+  ctx.clip();
+
+  if (code === 'bg_s') {
+    // Recessed Temple Stone Wall
+    ctx.fillStyle = '#273244';
+    ctx.fillRect(x, y, s, s);
+    ctx.fillStyle = seed > 0.5 ? 'rgba(15, 23, 42, 0.22)' : 'rgba(148, 163, 184, 0.06)';
+    ctx.fillRect(x + 2, y + 2, s * 0.45, s * 0.44);
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, y + s * 0.5);
+    ctx.lineTo(x + s, y + s * 0.5);
+    const j1 = (tx + ty) % 2 === 0 ? s * 0.5 : s * 0.22;
+    const j2 = (tx + ty) % 2 === 0 ? s * 0.18 : s * 0.72;
+    ctx.moveTo(x + j1, y);
+    ctx.lineTo(x + j1, y + s * 0.5);
+    ctx.moveTo(x + j2, y + s * 0.5);
+    ctx.lineTo(x + j2, y + s);
+    ctx.stroke();
+  } else if (code === 'bg_w') {
+    // Recessed Timber Planks Wall
+    ctx.fillStyle = '#4a2810';
+    ctx.fillRect(x, y, s, s);
+    ctx.fillStyle = '#3d200c';
+    ctx.fillRect(x, y + 10, s, 2);
+    ctx.fillRect(x, y + 21, s, 2);
+    ctx.fillStyle = 'rgba(251, 191, 36, 0.07)';
+    ctx.fillRect(x, y + 2, s, 2);
+    ctx.fillRect(x, y + 13, s, 2);
+    ctx.fillRect(x, y + 24, s, 2);
+    // Staggered vertical plank seams + tiny rivets
+    const seam1 = (tx + ty) % 2 === 0 ? 12 : 22;
+    const seam2 = (tx + ty) % 2 === 0 ? 24 : 8;
+    ctx.fillStyle = '#291407';
+    ctx.fillRect(x + seam1, y, 1.5, 11);
+    ctx.fillRect(x + seam2, y + 11, 1.5, 11);
+    ctx.fillRect(x + seam1, y + 22, 1.5, 10);
+  } else if (code === 'bg_b') {
+    // Recessed Fortress Brick Wall
+    ctx.fillStyle = '#5b2329';
+    ctx.fillRect(x, y, s, s);
+    if (seed > 0.55) {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+      ctx.fillRect(x, y + 8, s * 0.5, 8);
+    } else if (seed < 0.3) {
+      ctx.fillStyle = 'rgba(254, 202, 202, 0.07)';
+      ctx.fillRect(x + s * 0.5, y + 16, s * 0.5, 8);
+    }
+    ctx.fillStyle = '#2e1115';
+    for (let row = 0; row < 4; row++) {
+      const ry = y + row * 8;
+      ctx.fillRect(x, ry, s, 1.5);
+      const offset = (row + tx) % 2 === 0 ? 15 : 5;
+      ctx.fillRect(x + offset, ry, 1.5, 8);
+      if (offset < 10) {
+        ctx.fillRect(x + offset + 16, ry, 1.5, 8);
+      }
+    }
+  } else if (code === 'bg_d') {
+    // Recessed Cavern Soil Wall
+    ctx.fillStyle = '#3b2010';
+    ctx.fillRect(x, y, s, s);
+    ctx.fillStyle = 'rgba(20, 8, 3, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(x + 8 + seed * 10, y + 10 + hash2D(tx, ty + 5) * 10, 4.5, 2.5, seed, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(146, 98, 62, 0.14)';
+    ctx.fillRect(x + 14 + Math.floor(seed * 9), y + 21, 5, 3);
+  } else if (code === 'bg_i') {
+    // Recessed Glacial Frost Wall
+    ctx.fillStyle = '#0e3f63';
+    ctx.fillRect(x, y, s, s);
+    ctx.fillStyle = 'rgba(125, 211, 252, 0.12)';
+    ctx.beginPath();
+    ctx.moveTo(x + 2, y);
+    ctx.lineTo(x + 12, y);
+    ctx.lineTo(x, y + 12);
+    ctx.lineTo(x, y + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(7, 30, 52, 0.4)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, s - 1, s - 1);
+  }
+
+  // Subtle dark recessed edge framing on exposed sides so background walls have crisp silhouette
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.42)';
+  if (!m.n) ctx.fillRect(x, y, s, 2.5);
+  if (!m.s) ctx.fillRect(x, y + s - 2.5, s, 2.5);
+  if (!m.w) ctx.fillRect(x, y, 2.5, s);
+  if (!m.e) ctx.fillRect(x + s - 2.5, y, 2.5, s);
+
+  ctx.restore();
 }
 
 export interface ThemePalette {

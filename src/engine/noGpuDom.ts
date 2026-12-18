@@ -1,4 +1,4 @@
-import { LevelTheme, TILE_SIZE, TileCode, parseTileKey, tileKey } from '../types/game';
+import { BgTileCode, LevelTheme, TILE_SIZE, TileCode, parseTileKey, tileKey } from '../types/game';
 
 export const NO_GPU_SKY_COLORS: Record<LevelTheme, string> = {
   meadow: '#2563eb',
@@ -15,6 +15,7 @@ export function renderNoGpuTilesToDom(
   container: HTMLDivElement,
   tiles: Record<string, TileCode>,
   options?: {
+    bgTiles?: Record<string, BgTileCode>;
     collectedCoins?: Set<string>;
     activeCheckpointKey?: string | null;
     goalLocked?: boolean;
@@ -22,6 +23,53 @@ export function renderNoGpuTilesToDom(
 ) {
   const frag = document.createDocumentFragment();
 
+  // Pass 1: Background wall tiles (rendered behind foreground interactive & gravity blocks)
+  const bgTiles = options?.bgTiles;
+  if (bgTiles) {
+    const bgColors: Record<BgTileCode, { fill: string; edge: string }> = {
+      bg_s: { fill: '#283345', edge: '#18202c' },
+      bg_w: { fill: '#4a2810', edge: '#2d1607' },
+      bg_b: { fill: '#572228', edge: '#361317' },
+      bg_d: { fill: '#3b2010', edge: '#241208' },
+      bg_i: { fill: '#0e3f63', edge: '#072740' },
+      bg_l: { fill: 'rgba(15, 23, 42, 0.35)', edge: '#1e293b' },
+    };
+    for (const [key, code] of Object.entries(bgTiles)) {
+      const pos = parseTileKey(key);
+      if (!pos) continue;
+      const cfg = bgColors[code];
+      if (!cfg) continue;
+
+      const el = document.createElement('div');
+      const style = el.style;
+      style.position = 'absolute';
+      style.left = `${pos.x * TILE_SIZE}px`;
+      style.top = `${pos.y * TILE_SIZE}px`;
+      style.width = `${TILE_SIZE}px`;
+      style.height = `${TILE_SIZE}px`;
+      style.boxSizing = 'border-box';
+      style.pointerEvents = 'none';
+      style.backgroundColor = cfg.fill;
+
+      const hasBg = (dx: number, dy: number) => Boolean(bgTiles[tileKey(pos.x + dx, pos.y + dy)]);
+      if (!hasBg(0, -1)) style.borderTop = `2px solid ${cfg.edge}`;
+      if (!hasBg(0, 1)) style.borderBottom = `2px solid ${cfg.edge}`;
+      if (!hasBg(-1, 0)) style.borderLeft = `2px solid ${cfg.edge}`;
+      if (!hasBg(1, 0)) style.borderRight = `2px solid ${cfg.edge}`;
+
+      if (code === 'bg_l') {
+        style.color = '#334155';
+        style.fontSize = '22px';
+        style.lineHeight = `${TILE_SIZE - 4}px`;
+        style.textAlign = 'center';
+        el.textContent = '+';
+      }
+
+      frag.appendChild(el);
+    }
+  }
+
+  // Pass 2: Foreground tiles (terrain, gravity fields, interactive items)
   for (const [key, code] of Object.entries(tiles)) {
     const pos = parseTileKey(key);
     if (!pos) continue;

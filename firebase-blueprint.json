@@ -90,7 +90,8 @@
           "enum": ["meadow", "sunset", "twilight", "alpine"]
         },
         "width": {
-          "type": "integer"
+          "type": "integer",
+          "description": "Horizontal level length in tiles (24..256)."
         },
         "height": {
           "type": "integer"
@@ -115,9 +116,17 @@
           "type": "boolean",
           "description": "When true, players must collect every Star Coin in the level before touching the Goal Gate clears it."
         },
+        "timeLimitSec": {
+          "type": "integer",
+          "description": "Optional time limit in seconds (5..3600). Players lose if they do not reach the goal before time runs out."
+        },
         "tiles": {
           "type": "object",
-          "description": "Sparse map of 'x_y' coordinates to short block codes (max 1600 entries)."
+          "description": "Sparse map of 'x_y' coordinates to short block codes (max 4500 entries)."
+        },
+        "bgTiles": {
+          "type": "object",
+          "description": "Optional sparse map of 'x_y' coordinates to background block codes (max 4500 entries)."
         },
         "playCount": {
           "type": "integer"

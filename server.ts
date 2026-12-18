@@ -11,6 +11,10 @@ const ALLOWED_TILE_CODES = new Set([
   'g', 's', 'p', 'i', 'sp', 'k', 'gu', 'gd', 'gl', 'gr', 'c', 'ch', 'st', 'go',
 ]);
 
+const ALLOWED_BG_TILE_CODES = new Set([
+  'bg_s', 'bg_w', 'bg_b', 'bg_i', 'bg_d', 'bg_l',
+]);
+
 interface PeerSession {
   socket: WebSocket;
   levelRoomId: string;
@@ -35,7 +39,7 @@ interface PeerSession {
 interface LevelRoom {
   id: string;
   sessions: Map<string, PeerSession>;
-  patchHistory: Map<string, { x: number; y: number; code: string | null; at: number }>;
+  patchHistory: Map<string, { x: number; y: number; code: string | null; layer: 'fg' | 'bg'; at: number }>;
 }
 
 const activeRooms = new Map<string, LevelRoom>();
@@ -174,8 +178,8 @@ async function boot() {
           username,
           avatarColor,
           mode,
-          x: boundNumber(data.x, -200, 3200, 160),
-          y: boundNumber(data.y, -200, 1800, 640),
+          x: boundNumber(data.x, -400, 9000, 160),
+          y: boundNumber(data.y, -400, 2400, 640),
           vx: 0,
           vy: 0,
           gravX: 0,
@@ -196,10 +200,10 @@ async function boot() {
           .map(toPublicPeer);
 
         const now = Date.now();
-        const recentPatches: Array<{ x: number; y: number; code: string | null }> = [];
+        const recentPatches: Array<{ x: number; y: number; code: string | null; layer: 'fg' | 'bg' }> = [];
         for (const [key, item] of room.patchHistory) {
           if (now - item.at < 8000) {
-            recentPatches.push({ x: item.x, y: item.y, code: item.code });
+            recentPatches.push({ x: item.x, y: item.y, code: item.code, layer: item.layer });
           } else {
             room.patchHistory.delete(key);
           }
@@ -231,7 +235,7 @@ async function boot() {
 
       if (kind === 'player:state') {
         session.mode = data.mode === 'play' ? 'play' : 'build';
-        session.x = boundNumber(data.x, -400, 4000, session.x);
+        session.x = boundNumber(data.x, -400, 9000, session.x);
         session.y = boundNumber(data.y, -400, 2400, session.y);
         session.vx = boundNumber(data.vx, -1600, 1600, 0);
         session.vy = boundNumber(data.vy, -1600, 1600, 0);
@@ -248,11 +252,17 @@ async function boot() {
           session.animState = data.animState;
         }
         session.cursorTileX =
-          typeof data.cursorTileX === 'number' && Number.isInteger(data.cursorTileX)
+          typeof data.cursorTileX === 'number' &&
+          Number.isInteger(data.cursorTileX) &&
+          data.cursorTileX >= 0 &&
+          data.cursorTileX < 256
             ? data.cursorTileX
             : null;
         session.cursorTileY =
-          typeof data.cursorTileY === 'number' && Number.isInteger(data.cursorTileY)
+          typeof data.cursorTileY === 'number' &&
+          Number.isInteger(data.cursorTileY) &&
+          data.cursorTileY >= 0 &&
+          data.cursorTileY < 32
             ? data.cursorTileY
             : null;
         if (typeof data.selectedTile === 'string' && data.selectedTile.length <= 8) {
@@ -267,23 +277,25 @@ async function boot() {
         const x = data.x;
         const y = data.y;
         const code = data.code;
+        const layer: 'fg' | 'bg' = data.layer === 'bg' ? 'bg' : 'fg';
         if (
           typeof x !== 'number' ||
           typeof y !== 'number' ||
           !Number.isInteger(x) ||
           !Number.isInteger(y) ||
           x < 0 ||
-          x >= 64 ||
+          x >= 256 ||
           y < 0 ||
           y >= 32
         ) {
           return;
         }
-        if (code !== null && (typeof code !== 'string' || !ALLOWED_TILE_CODES.has(code))) {
+        const allowedSet = layer === 'bg' ? ALLOWED_BG_TILE_CODES : ALLOWED_TILE_CODES;
+        if (code !== null && (typeof code !== 'string' || !allowedSet.has(code))) {
           return;
         }
 
-        room.patchHistory.set(`${x}_${y}`, { x, y, code, at: Date.now() });
+        room.patchHistory.set(`${layer}:${x}_${y}`, { x, y, code, layer, at: Date.now() });
         sendToRoom(
           room,
           {
@@ -291,6 +303,7 @@ async function boot() {
             x,
             y,
             code,
+            layer,
             byUid: session.uid,
             byName: session.username,
           },
