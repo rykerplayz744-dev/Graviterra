@@ -264,6 +264,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       await saveLevelTiles(initialLevel.id, tilesRef.current);
       localDirtyRef.current = false;
       setSaveStatus('saved');
+      setLevelMeta((prev) =>
+        prev.bestTimeMs == null
+          ? prev
+          : {
+              ...prev,
+              bestTimeMs: null,
+              bestTimePlayerId: null,
+              bestTimePlayerName: null,
+            }
+      );
     } catch {
       setSaveStatus('dirty');
       showNotice('Could not save changes to server.');
@@ -346,6 +356,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       }
 
       recountCoins();
+      setLevelMeta((prev) =>
+        prev.bestTimeMs == null
+          ? prev
+          : {
+              ...prev,
+              bestTimeMs: null,
+              bestTimePlayerId: null,
+              bestTimePlayerName: null,
+            }
+      );
 
       if (broadcast) {
         mpSessionRef.current?.sendTilePatch(tx, ty, nextCode);
@@ -370,6 +390,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
     tileVersionRef.current += 1;
     recountCoins();
+    setLevelMeta((prev) =>
+      prev.bestTimeMs == null
+        ? prev
+        : {
+            ...prev,
+            bestTimeMs: null,
+            bestTimePlayerId: null,
+            bestTimePlayerName: null,
+          }
+    );
     mpSessionRef.current?.sendTilePatch(last.x, last.y, last.prev);
     scheduleAutoSave();
   }, [noGpu, recountCoins, scheduleAutoSave]);
@@ -482,6 +512,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         isPublic: editPublic,
         allowCollab: editCollab,
         requireAllCoins: editRequireAllCoins,
+        bestTimeMs: null,
+        bestTimePlayerId: null,
+        bestTimePlayerName: null,
       }));
       setShowSettingsModal(false);
       showNotice('Level settings updated.');
@@ -1515,21 +1548,24 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 <span>{onlinePeers.length + 1} in room</span>
                 <span aria-hidden="true">·</span>
                 <span>{transport === 'websocket' ? 'Live Server' : 'Cloud Sync'}</span>
-                {levelMeta.bestTimeMs != null && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      title={`Fastest clear: ${formatClearTime(levelMeta.bestTimeMs)} by ${
-                        levelMeta.bestTimePlayerName || 'Explorer'
-                      }`}
-                      className="inline-flex items-center gap-1 text-amber-300"
-                    >
-                      <Trophy className="w-3 h-3 text-amber-400" />
-                      <span>
-                        {formatClearTime(levelMeta.bestTimeMs)} ({levelMeta.bestTimePlayerName || 'Explorer'})
-                      </span>
+                <span aria-hidden="true">·</span>
+                {levelMeta.bestTimeMs != null ? (
+                  <span
+                    title={`Fastest clear: ${formatClearTime(levelMeta.bestTimeMs)} by ${
+                      levelMeta.bestTimePlayerName || 'Explorer'
+                    }`}
+                    className="inline-flex items-center gap-1 text-amber-300"
+                  >
+                    <Trophy className="w-3 h-3 text-amber-400" />
+                    <span>
+                      {formatClearTime(levelMeta.bestTimeMs)} ({levelMeta.bestTimePlayerName || 'Explorer'})
                     </span>
-                  </>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-slate-400">
+                    <Trophy className="w-3 h-3 text-slate-500" />
+                    <span>Hasn&apos;t been beaten yet</span>
+                  </span>
                 )}
               </div>
             </div>

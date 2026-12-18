@@ -464,7 +464,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                               </span>
                             </span>
                           ) : (
-                            <span className="text-slate-500">No fastest clear yet</span>
+                            <span className="text-slate-500">Hasn&apos;t been beaten yet</span>
                           )}
                         </div>
                       </div>

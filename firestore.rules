@@ -109,6 +109,15 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function recordResetOrUntouched() {
+      return !incoming().diff(existing()).affectedKeys().hasAny(['bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName'])
+        || (
+          incoming().bestTimeMs == null
+          && incoming().bestTimePlayerId == null
+          && incoming().bestTimePlayerName == null
+        );
+    }
+
     // === Private User Accounts (PII Strictly Isolated to Owner) ===
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
@@ -186,17 +195,24 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: Owner updates settings or tiles
+          // Action 1: Owner updates settings or tiles (and may reset fastest record to null)
           (
             existing().ownerId == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'theme', 'isPublic', 'allowCollab', 'requireAllCoins', 'tiles', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'theme', 'isPublic', 'allowCollab', 'requireAllCoins', 'tiles',
+              'bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName', 'updatedAt'
+            ])
+            && recordResetOrUntouched()
           )
           ||
-          // Action 2: Verified collaborator edits tiles on public collaborative level
+          // Action 2: Verified collaborator edits tiles on public collaborative level (and may reset fastest record to null)
           (
             existing().isPublic == true
             && existing().allowCollab == true
-            && incoming().diff(existing()).affectedKeys().hasOnly(['tiles', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tiles', 'bestTimeMs', 'bestTimePlayerId', 'bestTimePlayerName', 'updatedAt'
+            ])
+            && recordResetOrUntouched()
           )
           ||
           // Action 3: Verified player increments playCount by 1 on public level

@@ -304,6 +304,9 @@ export async function saveLevelTiles(
   try {
     await updateDoc(doc(db, 'levels', levelId), {
       tiles: sanitizeTilesMap(tiles),
+      bestTimeMs: null,
+      bestTimePlayerId: null,
+      bestTimePlayerName: null,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -329,6 +332,9 @@ export async function updateLevelSettings(
       isPublic: updates.isPublic,
       allowCollab: updates.allowCollab,
       requireAllCoins: Boolean(updates.requireAllCoins),
+      bestTimeMs: null,
+      bestTimePlayerId: null,
+      bestTimePlayerName: null,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
