@@ -198,7 +198,12 @@ $$;
 
 grant execute on function public.submit_fastest_clear(text, integer) to authenticated;
 
--- 5. Enable Realtime updates for levels table
+-- 5. Grant Table Privileges to Authenticated Users (Row Level Security still enforces every row check)
+grant usage on schema public to authenticated;
+grant select, insert, update on table public.profiles to authenticated;
+grant select, insert, update, delete on table public.levels to authenticated;
+
+-- 6. Enable Realtime updates for levels table
 do $$
 begin
   if not exists (
