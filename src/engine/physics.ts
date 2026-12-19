@@ -56,6 +56,8 @@ export interface LocalPlayer {
   runTime: number;
   hitstopTimer: number;
   hurtFlashTimer: number;
+  physicsAccumulator: number;
+  pendingJumpPress: boolean;
   scarfTrail: Array<{ x: number; y: number }>;
 }
 
@@ -75,6 +77,7 @@ export interface SimulationEvents {
   timeLimitExpired: boolean;
 }
 
+const PHYSICS_FIXED_DT = 1 / 60;
 const GRAVITY_ACCEL = 1180;
 const MAX_FALL_SPEED = 640;
 const MOVE_SPEED = 248;
@@ -134,6 +137,8 @@ export function createLocalPlayer(tiles: Record<string, TileCode>): LocalPlayer 
     runTime: 0,
     hitstopTimer: 0,
     hurtFlashTimer: 0,
+    physicsAccumulator: 0,
+    pendingJumpPress: false,
     scarfTrail: trail,
   };
 }
@@ -171,6 +176,8 @@ export function resetPlayerToStart(player: LocalPlayer, tiles: Record<string, Ti
   player.runTime = 0;
   player.hitstopTimer = 0;
   player.hurtFlashTimer = 0;
+  player.physicsAccumulator = 0;
+  player.pendingJumpPress = false;
   player.scarfTrail = Array.from({ length: 6 }, () => ({ x: spawn.x, y: spawn.y }));
 }
 
@@ -237,10 +244,74 @@ function respawnAtCheckpoint(player: LocalPlayer, particles: Particle[]) {
 }
 
 /**
- * Full 4-directional gravity platformer simulation step with sub-stepping,
- * coyote time, jump buffering, variable jump cut, ice friction, springs, and gravity fields.
+ * Fixed-timestep 60Hz wrapper around the 4-directional gravity platformer physics step.
+ * Running simulation in fixed 1/60s slices guarantees identical spring bounce heights,
+ * jump arcs, variable jump cuts, and gravity timing across Standard (60/144Hz),
+ * Low-End (30fps), and No GPU Mode (24fps).
  */
 export function stepPlayerPhysics(
+  player: LocalPlayer,
+  tiles: Record<string, TileCode>,
+  input: InputSnapshot,
+  dt: number,
+  particles: Particle[],
+  springTimers: Map<string, number>,
+  options?: {
+    requireAllCoins?: boolean;
+    allowDoubleJump?: boolean;
+    totalCoins?: number;
+    timeLimitSec?: number | null;
+    levelWidth?: number;
+  }
+): SimulationEvents {
+  const combined: SimulationEvents = {
+    shakeIntensity: 0,
+    goalJustReached: false,
+    goalLockedTouched: false,
+    timeLimitExpired: false,
+  };
+
+  if (input.jumpJustPressed) {
+    player.pendingJumpPress = true;
+  }
+
+  player.physicsAccumulator = Math.min(player.physicsAccumulator + Math.max(0, dt), 0.1);
+
+  let stepsRun = 0;
+  while (player.physicsAccumulator >= PHYSICS_FIXED_DT && stepsRun < 6) {
+    const stepInput: InputSnapshot = {
+      ...input,
+      jumpJustPressed: player.pendingJumpPress,
+    };
+    player.pendingJumpPress = false;
+
+    const ev = stepPlayerPhysicsFixed(
+      player,
+      tiles,
+      stepInput,
+      PHYSICS_FIXED_DT,
+      particles,
+      springTimers,
+      options
+    );
+    if (ev.shakeIntensity > combined.shakeIntensity) combined.shakeIntensity = ev.shakeIntensity;
+    if (ev.goalJustReached) combined.goalJustReached = true;
+    if (ev.goalLockedTouched) combined.goalLockedTouched = true;
+    if (ev.timeLimitExpired) combined.timeLimitExpired = true;
+
+    player.physicsAccumulator -= PHYSICS_FIXED_DT;
+    stepsRun += 1;
+
+    if (player.finished || player.failed) {
+      player.physicsAccumulator = 0;
+      break;
+    }
+  }
+
+  return combined;
+}
+
+function stepPlayerPhysicsFixed(
   player: LocalPlayer,
   tiles: Record<string, TileCode>,
   input: InputSnapshot,
