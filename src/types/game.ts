@@ -43,7 +43,7 @@ export type AnyTileCode = TileCode | BgTileCode | FgTileCode;
 
 export type TileLayer = 'fg' | 'bg' | 'cover';
 
-export type EditorTool = AnyTileCode | 'erase';
+export type EditorTool = AnyTileCode | 'erase' | 'select';
 
 export type LevelTheme = 'meadow' | 'sunset' | 'twilight' | 'alpine';
 

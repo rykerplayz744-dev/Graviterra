@@ -91,6 +91,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BoxSelect,
   Check,
   DoorOpen,
   Droplets,
@@ -98,6 +99,7 @@ import {
   Hammer,
   Lock,
   Minus,
+  Move,
   Paintbrush,
   Play,
   Plus,
@@ -108,6 +110,7 @@ import {
   Sparkles,
   Timer,
   TimerOff,
+  Trash2,
   Trophy,
   Undo2,
   Unlock,
@@ -119,7 +122,7 @@ import {
 
 const MIN_BRUSH_SIZE = 1;
 const MAX_BRUSH_SIZE = 7;
-const SINGLE_TILE_ONLY_TOOLS = new Set<EditorTool>(['st', 'go', 'ld']);
+const SINGLE_TILE_ONLY_TOOLS = new Set<EditorTool>(['st', 'go', 'ld', 'select']);
 
 interface UndoEntry {
   x: number;
@@ -127,6 +130,36 @@ interface UndoEntry {
   layer: TileLayer;
   prev: AnyTileCode | null;
   prevDoorTarget?: LevelDoorTarget | null;
+}
+
+interface SelectionTileCell {
+  rx: number;
+  ry: number;
+  fg?: TileCode;
+  bg?: BgTileCode;
+  cover?: FgTileCode;
+  doorTarget?: LevelDoorTarget;
+}
+
+interface EditorSelection {
+  origX: number;
+  origY: number;
+  w: number;
+  h: number;
+  x: number;
+  y: number;
+  floating: boolean;
+  cells: SelectionTileCell[];
+}
+
+interface SelectionUiSummary {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  floating: boolean;
+  moved: boolean;
+  tileCount: number;
 }
 
 function getEffectiveBrushSize(tool: EditorTool, brushSize: number): number {
@@ -377,6 +410,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   );
   const [selectedTool, setSelectedTool] = useState<EditorTool>('g');
   const [brushSize, setBrushSize] = useState<number>(1);
+  const [selectionUi, setSelectionUi] = useState<SelectionUiSummary | null>(null);
   const [paletteTab, setPaletteTab] = useState<
     'terrain' | 'gravity' | 'interactive' | 'background' | 'foreground'
   >('terrain');
@@ -441,6 +475,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const noGpuPlayerContainerRef = useRef<HTMLDivElement | null>(null);
   const noGpuEffectsRef = useRef<HTMLDivElement | null>(null);
   const noGpuHoverRef = useRef<HTMLDivElement | null>(null);
+  const noGpuSelectionGhostRef = useRef<HTMLDivElement | null>(null);
+  const noGpuSelectionPreviewRef = useRef<HTMLDivElement | null>(null);
+  const noGpuSelectionBoxRef = useRef<HTMLDivElement | null>(null);
   const tileVersionRef = useRef<number>(1);
 
   const tilesRef = useRef<Record<string, TileCode>>({ ...initialLevel.tiles });
@@ -504,10 +541,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   });
 
   const hoverTileRef = useRef<{ x: number; y: number } | null>(null);
+  const selectionRef = useRef<EditorSelection | null>(null);
+  const selectionPreviewVersionRef = useRef<number>(0);
+  const commitSelectionRef = useRef<((opts?: { keepSelection?: boolean; persistNow?: boolean }) => void) | null>(null);
   const pointerStateRef = useRef<{
     painting: boolean;
     erasing: boolean;
     panning: boolean;
+    selectMode: 'none' | 'marquee' | 'move';
+    selectAnchorX: number;
+    selectAnchorY: number;
+    grabOffsetX: number;
+    grabOffsetY: number;
     lastMouseX: number;
     lastMouseY: number;
     lastPaintedKey: string | null;
@@ -515,6 +560,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     painting: false,
     erasing: false,
     panning: false,
+    selectMode: 'none',
+    selectAnchorX: 0,
+    selectAnchorY: 0,
+    grabOffsetX: 0,
+    grabOffsetY: 0,
     lastMouseX: 0,
     lastMouseY: 0,
     lastPaintedKey: null,
@@ -611,10 +661,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   // Immediately exit Build Mode if the level creator disables editing for other players
   useEffect(() => {
     if (!canEdit && mode === 'build') {
+      commitSelectionRef.current?.({ keepSelection: false });
       modeRef.current = 'play';
       setMode('play');
       pointerStateRef.current.painting = false;
       pointerStateRef.current.erasing = false;
+      pointerStateRef.current.selectMode = 'none';
       resetPlayerToStart(playerRef.current, tilesRef.current);
       setBannerNotice('The level creator turned off editing for other players.');
     }
@@ -638,6 +690,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const persistTilesNow = useCallback(async () => {
     if (!canEditRef.current) return;
+    if (selectionRef.current?.floating) {
+      commitSelectionRef.current?.({ keepSelection: true });
+    }
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -1208,8 +1263,477 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     [applyTileChange, showNotice]
   );
 
+  const countTilesInRect = useCallback((rx: number, ry: number, rw: number, rh: number): number => {
+    let count = 0;
+    for (let y = ry; y < ry + rh; y++) {
+      for (let x = rx; x < rx + rw; x++) {
+        const k = tileKey(x, y);
+        if (tilesRef.current[k] || bgTilesRef.current[k] || fgTilesRef.current[k]) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }, []);
+
+  const syncSelectionUi = useCallback(() => {
+    const sel = selectionRef.current;
+    if (!sel) {
+      setSelectionUi(null);
+      return;
+    }
+    const tileCount = sel.floating ? sel.cells.length : countTilesInRect(sel.x, sel.y, sel.w, sel.h);
+    setSelectionUi({
+      x: sel.x,
+      y: sel.y,
+      w: sel.w,
+      h: sel.h,
+      floating: sel.floating,
+      moved: sel.floating && (sel.x !== sel.origX || sel.y !== sel.origY),
+      tileCount,
+    });
+  }, [countTilesInRect]);
+
+  const liftSelectionIfNeeded = useCallback((): boolean => {
+    const sel = selectionRef.current;
+    if (!sel) return false;
+    if (sel.floating) return true;
+
+    const cells: SelectionTileCell[] = [];
+    for (let ry = 0; ry < sel.h; ry++) {
+      for (let rx = 0; rx < sel.w; rx++) {
+        const tx = sel.origX + rx;
+        const ty = sel.origY + ry;
+        const k = tileKey(tx, ty);
+        const fg = tilesRef.current[k];
+        const bg = bgTilesRef.current[k];
+        const cover = fgTilesRef.current[k];
+        const doorTarget = doorTargetsRef.current[k];
+        if (fg || bg || cover) {
+          cells.push({
+            rx,
+            ry,
+            ...(fg ? { fg } : {}),
+            ...(bg ? { bg } : {}),
+            ...(cover ? { cover } : {}),
+            ...(fg === 'ld' && doorTarget ? { doorTarget: { ...doorTarget } } : {}),
+          });
+          delete tilesRef.current[k];
+          delete bgTilesRef.current[k];
+          delete fgTilesRef.current[k];
+          delete doorTargetsRef.current[k];
+          fgAlphaMapRef.current.delete(k);
+        }
+      }
+    }
+
+    if (cells.length === 0) {
+      showNotice('Selected area is empty — drag over blocks to move them.');
+      return false;
+    }
+
+    sel.cells = cells;
+    sel.floating = true;
+    tileVersionRef.current += 1;
+    selectionPreviewVersionRef.current += 1;
+    syncSelectionUi();
+    return true;
+  }, [showNotice, syncSelectionUi]);
+
+  const commitFloatingSelection = useCallback(
+    (opts?: { keepSelection?: boolean; persistNow?: boolean }) => {
+      const keepSelection = opts?.keepSelection ?? true;
+      const sel = selectionRef.current;
+      if (!sel) return;
+
+      if (!sel.floating) {
+        if (!keepSelection) {
+          selectionRef.current = null;
+          selectionPreviewVersionRef.current += 1;
+          syncSelectionUi();
+        }
+        return;
+      }
+
+      const maxW = levelWidthRef.current;
+      const maxH = levelHeightRef.current;
+      const moved = sel.x !== sel.origX || sel.y !== sel.origY;
+
+      if (!moved) {
+        for (const c of sel.cells) {
+          const k = tileKey(sel.origX + c.rx, sel.origY + c.ry);
+          if (c.fg) tilesRef.current[k] = c.fg;
+          if (c.bg) bgTilesRef.current[k] = c.bg;
+          if (c.cover) fgTilesRef.current[k] = c.cover;
+          if (c.fg === 'ld' && c.doorTarget) {
+            doorTargetsRef.current[k] = { ...c.doorTarget };
+          }
+        }
+        sel.floating = false;
+        sel.cells = [];
+        if (!keepSelection) {
+          selectionRef.current = null;
+        }
+        tileVersionRef.current += 1;
+        selectionPreviewVersionRef.current += 1;
+        syncSelectionUi();
+        return;
+      }
+
+      const liftedByOrigKey = new Map<string, SelectionTileCell>();
+      const affectedKeys = new Set<string>();
+
+      let movingSpawn = false;
+      let movingGoal = false;
+      for (const c of sel.cells) {
+        const ok = tileKey(sel.origX + c.rx, sel.origY + c.ry);
+        liftedByOrigKey.set(ok, c);
+        affectedKeys.add(ok);
+        const dx = sel.x + c.rx;
+        const dy = sel.y + c.ry;
+        if (dx >= 0 && dx < maxW && dy >= 0 && dy < maxH) {
+          affectedKeys.add(tileKey(dx, dy));
+        }
+        if (c.fg === 'st') movingSpawn = true;
+        if (c.fg === 'go') movingGoal = true;
+      }
+
+      if (movingSpawn || movingGoal) {
+        for (const [k, v] of Object.entries(tilesRef.current)) {
+          if ((movingSpawn && v === 'st') || (movingGoal && v === 'go')) {
+            affectedKeys.add(k);
+          }
+        }
+      }
+
+      const beforeState = new Map<
+        string,
+        {
+          fg: TileCode | null;
+          bg: BgTileCode | null;
+          cover: FgTileCode | null;
+          doorTarget: LevelDoorTarget | null;
+        }
+      >();
+      for (const k of affectedKeys) {
+        const lifted = liftedByOrigKey.get(k);
+        beforeState.set(k, {
+          fg: lifted ? lifted.fg ?? null : tilesRef.current[k] ?? null,
+          bg: lifted ? lifted.bg ?? null : bgTilesRef.current[k] ?? null,
+          cover: lifted ? lifted.cover ?? null : fgTilesRef.current[k] ?? null,
+          doorTarget: lifted ? lifted.doorTarget ?? null : doorTargetsRef.current[k] ?? null,
+        });
+      }
+
+      // Remove any stray duplicate spawn/goal outside destination before writing
+      if (movingSpawn || movingGoal) {
+        for (const [k, v] of Object.entries(tilesRef.current)) {
+          if ((movingSpawn && v === 'st') || (movingGoal && v === 'go')) {
+            delete tilesRef.current[k];
+          }
+        }
+      }
+
+      for (const c of sel.cells) {
+        const dx = sel.x + c.rx;
+        const dy = sel.y + c.ry;
+        if (dx < 0 || dx >= maxW || dy < 0 || dy >= maxH) continue;
+        const dk = tileKey(dx, dy);
+
+        if (c.fg) {
+          tilesRef.current[dk] = c.fg;
+          if (c.fg === 'ld' && c.doorTarget) {
+            doorTargetsRef.current[dk] = { ...c.doorTarget };
+          } else {
+            delete doorTargetsRef.current[dk];
+          }
+          if (blocksBackgroundTile(c.fg) && !c.bg) {
+            delete bgTilesRef.current[dk];
+          }
+          if (isSolidTile(c.fg) && !c.cover) {
+            delete fgTilesRef.current[dk];
+            fgAlphaMapRef.current.delete(dk);
+          }
+        }
+        if (c.bg) {
+          if (!c.fg && blocksBackgroundTile(tilesRef.current[dk])) {
+            delete tilesRef.current[dk];
+            delete doorTargetsRef.current[dk];
+          }
+          bgTilesRef.current[dk] = c.bg;
+        }
+        if (c.cover) {
+          if (!c.fg && isSolidTile(tilesRef.current[dk])) {
+            delete tilesRef.current[dk];
+            delete doorTargetsRef.current[dk];
+          }
+          fgTilesRef.current[dk] = c.cover;
+        }
+      }
+
+      const undoBatch: UndoEntry[] = [];
+      let popCount = 0;
+
+      for (const k of affectedKeys) {
+        const pos = parseTileKey(k, maxW, maxH);
+        if (!pos) continue;
+        const before = beforeState.get(k);
+        if (!before) continue;
+
+        const afterFg = tilesRef.current[k] ?? null;
+        const afterDoor = afterFg === 'ld' ? doorTargetsRef.current[k] ?? null : null;
+        const doorChanged =
+          afterFg === 'ld' &&
+          before.fg === 'ld' &&
+          (afterDoor?.levelId !== before.doorTarget?.levelId ||
+            afterDoor?.levelTitle !== before.doorTarget?.levelTitle);
+
+        if (afterFg !== before.fg || doorChanged) {
+          undoBatch.push({
+            x: pos.x,
+            y: pos.y,
+            layer: 'fg',
+            prev: before.fg,
+            prevDoorTarget: before.doorTarget,
+          });
+          mpSessionRef.current?.sendTilePatch(pos.x, pos.y, afterFg, 'fg', afterDoor);
+          if (!noGpu && afterFg !== null && popCount < 40) {
+            tilePopTimersRef.current.set(k, 1.0);
+            popCount += 1;
+          }
+        }
+
+        const afterBg = bgTilesRef.current[k] ?? null;
+        if (afterBg !== before.bg) {
+          undoBatch.push({
+            x: pos.x,
+            y: pos.y,
+            layer: 'bg',
+            prev: before.bg,
+          });
+          mpSessionRef.current?.sendTilePatch(pos.x, pos.y, afterBg, 'bg');
+          if (!noGpu && afterBg !== null && popCount < 40) {
+            tilePopTimersRef.current.set(`bg:${k}`, 1.0);
+            popCount += 1;
+          }
+        }
+
+        const afterCover = fgTilesRef.current[k] ?? null;
+        if (afterCover !== before.cover) {
+          undoBatch.push({
+            x: pos.x,
+            y: pos.y,
+            layer: 'cover',
+            prev: before.cover,
+          });
+          mpSessionRef.current?.sendTilePatch(pos.x, pos.y, afterCover, 'cover');
+          if (!noGpu && afterCover !== null && popCount < 40) {
+            tilePopTimersRef.current.set(`fg:${k}`, 1.0);
+            popCount += 1;
+          }
+        }
+      }
+
+      if (undoBatch.length > 0) {
+        commitActiveUndoBatch();
+        undoStackRef.current.push(undoBatch);
+        if (undoStackRef.current.length > 80) undoStackRef.current.shift();
+        soundFX.playPlaceTile('s');
+      }
+
+      sel.origX = sel.x;
+      sel.origY = sel.y;
+      sel.floating = false;
+      sel.cells = [];
+      if (!keepSelection) {
+        selectionRef.current = null;
+      }
+
+      recountCoins();
+      tileVersionRef.current += 1;
+      selectionPreviewVersionRef.current += 1;
+      syncSelectionUi();
+
+      if (undoBatch.length > 0) {
+        setLevelMeta((prev) =>
+          prev.bestTimeMs == null
+            ? prev
+            : {
+                ...prev,
+                bestTimeMs: null,
+                bestTimePlayerId: null,
+                bestTimePlayerName: null,
+              }
+        );
+        scheduleAutoSave();
+        if (opts?.persistNow) {
+          void persistTilesNow();
+        }
+      }
+    },
+    [commitActiveUndoBatch, noGpu, persistTilesNow, recountCoins, scheduleAutoSave, syncSelectionUi]
+  );
+
+  useEffect(() => {
+    commitSelectionRef.current = commitFloatingSelection;
+  }, [commitFloatingSelection]);
+
+  const cancelFloatingSelection = useCallback(
+    (clearBox = false) => {
+      const sel = selectionRef.current;
+      if (!sel) return;
+      if (sel.floating) {
+        for (const c of sel.cells) {
+          const k = tileKey(sel.origX + c.rx, sel.origY + c.ry);
+          if (c.fg) tilesRef.current[k] = c.fg;
+          if (c.bg) bgTilesRef.current[k] = c.bg;
+          if (c.cover) fgTilesRef.current[k] = c.cover;
+          if (c.fg === 'ld' && c.doorTarget) {
+            doorTargetsRef.current[k] = { ...c.doorTarget };
+          }
+        }
+        sel.x = sel.origX;
+        sel.y = sel.origY;
+        sel.floating = false;
+        sel.cells = [];
+        tileVersionRef.current += 1;
+      }
+      if (clearBox) {
+        selectionRef.current = null;
+      }
+      selectionPreviewVersionRef.current += 1;
+      syncSelectionUi();
+    },
+    [syncSelectionUi]
+  );
+
+  const deleteSelectedArea = useCallback(() => {
+    const sel = selectionRef.current;
+    if (!sel || !canEditRef.current || modeRef.current !== 'build') return;
+
+    const undoBatch: UndoEntry[] = [];
+    if (sel.floating) {
+      for (const c of sel.cells) {
+        const tx = sel.origX + c.rx;
+        const ty = sel.origY + c.ry;
+        if (c.fg) {
+          undoBatch.push({
+            x: tx,
+            y: ty,
+            layer: 'fg',
+            prev: c.fg,
+            prevDoorTarget: c.doorTarget ?? null,
+          });
+          mpSessionRef.current?.sendTilePatch(tx, ty, null, 'fg');
+        }
+        if (c.bg) {
+          undoBatch.push({ x: tx, y: ty, layer: 'bg', prev: c.bg });
+          mpSessionRef.current?.sendTilePatch(tx, ty, null, 'bg');
+        }
+        if (c.cover) {
+          undoBatch.push({ x: tx, y: ty, layer: 'cover', prev: c.cover });
+          mpSessionRef.current?.sendTilePatch(tx, ty, null, 'cover');
+        }
+      }
+    } else {
+      for (let ry = 0; ry < sel.h; ry++) {
+        for (let rx = 0; rx < sel.w; rx++) {
+          const tx = sel.x + rx;
+          const ty = sel.y + ry;
+          const k = tileKey(tx, ty);
+          const fg = tilesRef.current[k];
+          const bg = bgTilesRef.current[k];
+          const cover = fgTilesRef.current[k];
+          const doorTarget = doorTargetsRef.current[k] ?? null;
+
+          if (fg) {
+            delete tilesRef.current[k];
+            delete doorTargetsRef.current[k];
+            undoBatch.push({
+              x: tx,
+              y: ty,
+              layer: 'fg',
+              prev: fg,
+              prevDoorTarget: doorTarget,
+            });
+            mpSessionRef.current?.sendTilePatch(tx, ty, null, 'fg');
+          }
+          if (bg) {
+            delete bgTilesRef.current[k];
+            undoBatch.push({ x: tx, y: ty, layer: 'bg', prev: bg });
+            mpSessionRef.current?.sendTilePatch(tx, ty, null, 'bg');
+          }
+          if (cover) {
+            delete fgTilesRef.current[k];
+            fgAlphaMapRef.current.delete(k);
+            undoBatch.push({ x: tx, y: ty, layer: 'cover', prev: cover });
+            mpSessionRef.current?.sendTilePatch(tx, ty, null, 'cover');
+          }
+        }
+      }
+    }
+
+    selectionRef.current = null;
+    selectionPreviewVersionRef.current += 1;
+    syncSelectionUi();
+
+    if (undoBatch.length > 0) {
+      commitActiveUndoBatch();
+      undoStackRef.current.push(undoBatch);
+      if (undoStackRef.current.length > 80) undoStackRef.current.shift();
+      soundFX.playEraseTile();
+      recountCoins();
+      tileVersionRef.current += 1;
+      setLevelMeta((prev) =>
+        prev.bestTimeMs == null
+          ? prev
+          : {
+              ...prev,
+              bestTimeMs: null,
+              bestTimePlayerId: null,
+              bestTimePlayerName: null,
+            }
+      );
+      scheduleAutoSave();
+      void persistTilesNow();
+    }
+  }, [commitActiveUndoBatch, persistTilesNow, recountCoins, scheduleAutoSave, syncSelectionUi]);
+
+  const nudgeSelection = useCallback(
+    (dx: number, dy: number) => {
+      const sel = selectionRef.current;
+      if (!sel || !canEditRef.current || modeRef.current !== 'build') return;
+      if (!sel.floating && !liftSelectionIfNeeded()) return;
+      const maxX = Math.max(0, levelWidthRef.current - sel.w);
+      const maxY = Math.max(0, levelHeightRef.current - sel.h);
+      const nextX = Math.max(0, Math.min(maxX, sel.x + dx));
+      const nextY = Math.max(0, Math.min(maxY, sel.y + dy));
+      if (nextX === sel.x && nextY === sel.y) return;
+      sel.x = nextX;
+      sel.y = nextY;
+      syncSelectionUi();
+    },
+    [liftSelectionIfNeeded, syncSelectionUi]
+  );
+
+  // Auto-commit & clear selection whenever switching away from the Select tool
+  useEffect(() => {
+    if (selectedTool !== 'select' && selectionRef.current) {
+      commitFloatingSelection({ keepSelection: false, persistNow: true });
+    }
+  }, [selectedTool, commitFloatingSelection]);
+
   const handleUndo = useCallback(() => {
     if (!canEditRef.current || modeRef.current !== 'build') return;
+    if (selectionRef.current?.floating) {
+      cancelFloatingSelection(false);
+      return;
+    }
+    if (selectionRef.current) {
+      selectionRef.current = null;
+      selectionPreviewVersionRef.current += 1;
+      syncSelectionUi();
+    }
     commitActiveUndoBatch();
     const batch = undoStackRef.current.pop();
     if (!batch || batch.length === 0) return;
@@ -1283,10 +1807,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           }
     );
     scheduleAutoSave();
-  }, [commitActiveUndoBatch, noGpu, recountCoins, scheduleAutoSave]);
+  }, [cancelFloatingSelection, commitActiveUndoBatch, noGpu, recountCoins, scheduleAutoSave, syncSelectionUi]);
 
   const switchMode = useCallback((nextMode: PlayMode) => {
     if (nextMode === 'build' && !canEditRef.current) return;
+    if (nextMode === 'play' && selectionRef.current) {
+      commitSelectionRef.current?.({ keepSelection: false, persistNow: true });
+    }
     modeRef.current = nextMode;
     setMode(nextMode);
     if (nextMode === 'play') {
@@ -1455,6 +1982,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOwner) return;
+    if (selectionRef.current) {
+      commitFloatingSelection({ keepSelection: false });
+    }
     const nextTimeLimit = editTimeLimitEnabled
       ? sanitizeTimeLimitSec(editTimeLimitSec) ?? 30
       : null;
@@ -1585,6 +2115,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const handleQuickResizeDimension = async (delta: number) => {
     if (!isOwner || resizingWidth) return;
+    if (selectionRef.current) {
+      commitFloatingSelection({ keepSelection: false });
+    }
     const vert = Boolean(levelMeta.isVertical);
 
     if (vert) {
@@ -1812,8 +2345,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       initialLevel.id,
       (updated) => {
         setLevelMeta(updated);
-        // Apply remote tile snapshot only when we don't have unsaved local strokes or an in-flight save
-        if (!localDirtyRef.current && !saveInFlightRef.current) {
+        // Apply remote tile snapshot only when we don't have unsaved local strokes, an in-flight save, or a lifted selection
+        if (!localDirtyRef.current && !saveInFlightRef.current && !selectionRef.current?.floating) {
           tilesRef.current = { ...updated.tiles };
           bgTilesRef.current = { ...(updated.bgTiles ?? {}) };
           fgTilesRef.current = { ...(updated.fgTiles ?? {}) };
@@ -1874,6 +2407,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     mpSessionRef.current = session;
 
     return () => {
+      if (selectionRef.current?.floating) {
+        commitSelectionRef.current?.({ keepSelection: false });
+      }
       if (localDirtyRef.current && canEditRef.current) {
         if (isLocalOnlyLevelId(initialLevel.id) || quotaHaltedRef.current) {
           saveLocalLevelDraft(
@@ -1960,6 +2496,51 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           setSelectedTool('erase');
           return;
         }
+        if (key === 'm' || key === 'v') {
+          setSelectedTool('select');
+          return;
+        }
+        if (selectionRef.current) {
+          if (key === 'enter') {
+            e.preventDefault();
+            commitFloatingSelection({ keepSelection: true, persistNow: true });
+            return;
+          }
+          if (key === 'escape') {
+            e.preventDefault();
+            if (selectionRef.current.floating) {
+              cancelFloatingSelection(false);
+            } else {
+              cancelFloatingSelection(true);
+            }
+            return;
+          }
+          if (key === 'delete' || key === 'backspace') {
+            e.preventDefault();
+            deleteSelectedArea();
+            return;
+          }
+          if (key === 'arrowleft') {
+            e.preventDefault();
+            nudgeSelection(-1, 0);
+            return;
+          }
+          if (key === 'arrowright') {
+            e.preventDefault();
+            nudgeSelection(1, 0);
+            return;
+          }
+          if (key === 'arrowup') {
+            e.preventDefault();
+            nudgeSelection(0, -1);
+            return;
+          }
+          if (key === 'arrowdown') {
+            e.preventDefault();
+            nudgeSelection(0, 1);
+            return;
+          }
+        }
         if (key === '[' || key === '-') {
           e.preventDefault();
           updateBrushSize((prev) => prev - 1);
@@ -2004,6 +2585,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       pointerStateRef.current.painting = false;
       pointerStateRef.current.erasing = false;
       pointerStateRef.current.panning = false;
+      pointerStateRef.current.selectMode = 'none';
       strokeVisitedCellsRef.current.clear();
       commitActiveUndoBatch();
     };
@@ -2016,7 +2598,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [commitActiveUndoBatch, handleRestartRun, handleUndo, persistTilesNow, switchMode, updateBrushSize]);
+  }, [
+    cancelFloatingSelection,
+    commitActiveUndoBatch,
+    commitFloatingSelection,
+    deleteSelectedArea,
+    handleRestartRun,
+    handleUndo,
+    nudgeSelection,
+    persistTilesNow,
+    switchMode,
+    updateBrushSize,
+  ]);
 
   const triggerLevelDoorWarp = useCallback(
     async (target: LevelDoorTarget) => {
@@ -2316,6 +2909,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       const playerHostEl = noGpuPlayerContainerRef.current;
       const effectsEl = noGpuEffectsRef.current;
       const hoverEl = noGpuHoverRef.current;
+      const selGhostEl = noGpuSelectionGhostRef.current;
+      const selPreviewEl = noGpuSelectionPreviewRef.current;
+      const selBoxEl = noGpuSelectionBoxRef.current;
       if (!viewportEl || !worldEl || !tilesEl || !remotesEl || !playerHostEl || !effectsEl || !hoverEl) return;
 
       offscreenCanvasRef.current = null;
@@ -2343,6 +2939,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       let lastBuildBorder = '';
       let lastWorldW = 0;
       let lastWorldH = 0;
+      let lastNoGpuPreviewVer = -1;
 
       const tickNoGpu = (now: number) => {
         const rawDt = (now - lastTime) / 1000;
@@ -2435,10 +3032,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         } else {
           jumpJustPressedRef.current = false;
           const panSpeed = 460;
-          if (held.has('a') || held.has('arrowleft')) cam.x -= panSpeed * dt;
-          if (held.has('d') || held.has('arrowright')) cam.x += panSpeed * dt;
-          if (held.has('w') || held.has('arrowup')) cam.y -= panSpeed * dt;
-          if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
+          const hasSelection = Boolean(selectionRef.current);
+          if (held.has('a') || (!hasSelection && held.has('arrowleft'))) cam.x -= panSpeed * dt;
+          if (held.has('d') || (!hasSelection && held.has('arrowright'))) cam.x += panSpeed * dt;
+          if (held.has('w') || (!hasSelection && held.has('arrowup'))) cam.y -= panSpeed * dt;
+          if (held.has('s') || (!hasSelection && held.has('arrowdown'))) cam.y += panSpeed * dt;
           cam.x = Math.max(-w * 0.5, Math.min(worldW - w * 0.5, cam.x));
           cam.y = Math.max(-h * 0.5, Math.min(worldH - h * 0.5, cam.y));
         }
@@ -2696,8 +3294,97 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           }
         }
 
+        // Build Mode area selection & floating move preview (pure CPU HTML/DOM)
+        const activeSel = modeRef.current === 'build' && canEditRef.current ? selectionRef.current : null;
+        if (selGhostEl && selPreviewEl && selBoxEl) {
+          if (activeSel) {
+            if (activeSel.floating && (activeSel.x !== activeSel.origX || activeSel.y !== activeSel.origY)) {
+              selGhostEl.style.display = 'block';
+              selGhostEl.style.left = `${activeSel.origX * TILE_SIZE}px`;
+              selGhostEl.style.top = `${activeSel.origY * TILE_SIZE}px`;
+              selGhostEl.style.width = `${activeSel.w * TILE_SIZE}px`;
+              selGhostEl.style.height = `${activeSel.h * TILE_SIZE}px`;
+            } else {
+              selGhostEl.style.display = 'none';
+            }
+
+            if (activeSel.floating) {
+              if (lastNoGpuPreviewVer !== selectionPreviewVersionRef.current) {
+                lastNoGpuPreviewVer = selectionPreviewVersionRef.current;
+                const prevTiles: Record<string, TileCode> = {};
+                const prevBg: Record<string, BgTileCode> = {};
+                const prevFg: Record<string, FgTileCode> = {};
+                const prevDoors: Record<string, LevelDoorTarget> = {};
+                for (const c of activeSel.cells) {
+                  const rk = tileKey(c.rx, c.ry);
+                  if (c.fg) prevTiles[rk] = c.fg;
+                  if (c.bg) prevBg[rk] = c.bg;
+                  if (c.cover) prevFg[rk] = c.cover;
+                  if (c.fg === 'ld' && c.doorTarget) prevDoors[rk] = c.doorTarget;
+                }
+                renderNoGpuTilesToDom(selPreviewEl, prevTiles, {
+                  bgTiles: prevBg,
+                  fgTiles: prevFg,
+                  doorTargets: prevDoors,
+                  isBuildMode: true,
+                });
+              }
+              selPreviewEl.style.display = 'block';
+              selPreviewEl.style.left = `${activeSel.x * TILE_SIZE}px`;
+              selPreviewEl.style.top = `${activeSel.y * TILE_SIZE}px`;
+              selPreviewEl.style.width = `${activeSel.w * TILE_SIZE}px`;
+              selPreviewEl.style.height = `${activeSel.h * TILE_SIZE}px`;
+            } else {
+              selPreviewEl.style.display = 'none';
+              if (lastNoGpuPreviewVer !== -1) {
+                lastNoGpuPreviewVer = -1;
+                selPreviewEl.replaceChildren();
+              }
+            }
+
+            selBoxEl.style.display = 'block';
+            selBoxEl.style.left = `${activeSel.x * TILE_SIZE}px`;
+            selBoxEl.style.top = `${activeSel.y * TILE_SIZE}px`;
+            selBoxEl.style.width = `${activeSel.w * TILE_SIZE}px`;
+            selBoxEl.style.height = `${activeSel.h * TILE_SIZE}px`;
+            selBoxEl.style.border = activeSel.floating
+              ? '2px dashed #fbbf24'
+              : '2px dashed #38bdf8';
+            selBoxEl.style.backgroundColor = activeSel.floating
+              ? 'rgba(251, 191, 36, 0.14)'
+              : 'rgba(56, 189, 248, 0.14)';
+            const selLabel = activeSel.floating
+              ? `Moving ${activeSel.w}×${activeSel.h}`
+              : `${activeSel.w}×${activeSel.h} · Drag`;
+            if (selBoxEl.textContent !== selLabel) {
+              selBoxEl.textContent = selLabel;
+            }
+          } else {
+            selGhostEl.style.display = 'none';
+            selPreviewEl.style.display = 'none';
+            selBoxEl.style.display = 'none';
+            if (lastNoGpuPreviewVer !== -1) {
+              lastNoGpuPreviewVer = -1;
+              selPreviewEl.replaceChildren();
+            }
+          }
+        }
+
         // Build Mode hover box (supports 1x1 through 7x7 brush sizes)
-        if (modeRef.current === 'build' && canEditRef.current && hoverTileRef.current) {
+        const hoverInsideSel =
+          Boolean(activeSel) &&
+          Boolean(hoverTileRef.current) &&
+          hoverTileRef.current!.x >= activeSel!.x &&
+          hoverTileRef.current!.x < activeSel!.x + activeSel!.w &&
+          hoverTileRef.current!.y >= activeSel!.y &&
+          hoverTileRef.current!.y < activeSel!.y + activeSel!.h;
+
+        if (
+          modeRef.current === 'build' &&
+          canEditRef.current &&
+          hoverTileRef.current &&
+          !(selectedToolRef.current === 'select' && (hoverInsideSel || pointerStateRef.current.selectMode !== 'none'))
+        ) {
           const tool = selectedToolRef.current;
           const effectiveSize = getEffectiveBrushSize(tool, brushSizeRef.current);
           const footprint = getBrushFootprint(
@@ -2717,8 +3404,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           hoverEl.style.height = `${boxH}px`;
 
           const isErase = tool === 'erase';
+          const isSelect = tool === 'select';
           let blockedCount = 0;
-          if (!isErase) {
+          if (!isErase && !isSelect) {
             for (const cell of footprint.cells) {
               const cellKey = tileKey(cell.x, cell.y);
               const cellBlocked =
@@ -2731,9 +3419,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               if (cellBlocked) blockedCount += 1;
             }
           }
-          const allBlocked = !isErase && footprint.cells.length > 0 && blockedCount === footprint.cells.length;
+          const allBlocked =
+            !isErase && !isSelect && footprint.cells.length > 0 && blockedCount === footprint.cells.length;
 
-          if (isErase || allBlocked) {
+          if (isSelect) {
+            hoverEl.style.border = '2px dashed #38bdf8';
+            hoverEl.style.backgroundColor = 'rgba(56, 189, 248, 0.14)';
+          } else if (isErase || allBlocked) {
             hoverEl.style.border = '2px solid #fb7185';
             hoverEl.style.backgroundColor = 'rgba(244, 63, 94, 0.28)';
           } else if (isFgTileCode(tool)) {
@@ -2934,13 +3626,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           });
         }
       } else {
-        // Build Mode: smooth camera panning with WASD / Arrow keys
+        // Build Mode: smooth camera panning with WASD / Arrow keys (arrows nudge selection when active)
         jumpJustPressedRef.current = false;
         const panSpeed = 460 / CAMERA_ZOOM;
-        if (held.has('a') || held.has('arrowleft')) cam.x -= panSpeed * dt;
-        if (held.has('d') || held.has('arrowright')) cam.x += panSpeed * dt;
-        if (held.has('w') || held.has('arrowup')) cam.y -= panSpeed * dt;
-        if (held.has('s') || held.has('arrowdown')) cam.y += panSpeed * dt;
+        const hasSelection = Boolean(selectionRef.current);
+        if (held.has('a') || (!hasSelection && held.has('arrowleft'))) cam.x -= panSpeed * dt;
+        if (held.has('d') || (!hasSelection && held.has('arrowright'))) cam.x += panSpeed * dt;
+        if (held.has('w') || (!hasSelection && held.has('arrowup'))) cam.y -= panSpeed * dt;
+        if (held.has('s') || (!hasSelection && held.has('arrowdown'))) cam.y += panSpeed * dt;
         cam.x = Math.max(-viewW * 0.5, Math.min(worldW - viewW * 0.5, cam.x));
         cam.y = Math.max(-viewH * 0.5, Math.min(worldH - viewH * 0.5, cam.y));
 
@@ -3297,118 +3990,271 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
 
-      // Pass 5: Draw local hover preview in Build Mode on top of all layers (supports 1x1–7x7 brushes)
-      if (modeRef.current === 'build' && canEditRef.current && hoverTileRef.current) {
-        const hx = hoverTileRef.current.x;
-        const hy = hoverTileRef.current.y;
-        const tool = selectedToolRef.current;
-        const effectiveSize = getEffectiveBrushSize(tool, brushSizeRef.current);
-        const footprint = getBrushFootprint(
-          hx,
-          hy,
-          effectiveSize,
-          levelWidthRef.current,
-          levelHeightRef.current
-        );
-
-        let blockedCount = 0;
+      // Pass 4.9: Draw active area selection marquee & floating moved blocks in Build Mode
+      const activeSel = modeRef.current === 'build' && canEditRef.current ? selectionRef.current : null;
+      if (activeSel) {
         ctx.save();
-        for (const cell of footprint.cells) {
-          const px = cell.x * TILE_SIZE;
-          const py = cell.y * TILE_SIZE;
-          const cellKey = tileKey(cell.x, cell.y);
-          const isBlocked =
-            tool !== 'erase' &&
-            ((isBgTileCode(tool) && blocksBackgroundTile(tilesRef.current[cellKey])) ||
-              (isFgTileCode(tool) && isSolidTile(tilesRef.current[cellKey])) ||
-              (!isBgTileCode(tool) &&
-                !isFgTileCode(tool) &&
-                ((blocksBackgroundTile(tool) && Boolean(bgTilesRef.current[cellKey])) ||
-                  (isSolidTile(tool) && Boolean(fgTilesRef.current[cellKey])))));
-          if (isBlocked) blockedCount += 1;
 
-          if (tool === 'erase') {
-            ctx.fillStyle = 'rgba(244, 63, 94, 0.24)';
-            ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-          } else if (isBlocked) {
-            ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
-            ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
-            ctx.strokeStyle = '#fb7185';
-            ctx.lineWidth = 1.6;
-            ctx.beginPath();
-            ctx.moveTo(px + 7, py + 7);
-            ctx.lineTo(px + TILE_SIZE - 7, py + TILE_SIZE - 7);
-            ctx.moveTo(px + TILE_SIZE - 7, py + 7);
-            ctx.lineTo(px + 7, py + TILE_SIZE - 7);
-            ctx.stroke();
-          } else if (isFgTileCode(tool)) {
-            drawFgTile(ctx, tilesRef.current, fgTilesRef.current, cell.x, cell.y, tool, elapsedTime, {
-              alpha: 0.56,
+        // Translucent origin ghost outline when floating selection has been moved
+        if (activeSel.floating && (activeSel.x !== activeSel.origX || activeSel.y !== activeSel.origY)) {
+          const gx = activeSel.origX * TILE_SIZE;
+          const gy = activeSel.origY * TILE_SIZE;
+          const gw = activeSel.w * TILE_SIZE;
+          const gh = activeSel.h * TILE_SIZE;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
+          ctx.fillRect(gx, gy, gw, gh);
+          ctx.setLineDash([5, 5]);
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.7)';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(gx + 1, gy + 1, gw - 2, gh - 2);
+          ctx.setLineDash([]);
+        }
+
+        // Floating blocks preview (bg -> main -> secret cover)
+        if (activeSel.floating && activeSel.cells.length > 0) {
+          const floatFgMap: Record<string, TileCode> = {};
+          const floatBgMap: Record<string, BgTileCode> = {};
+          const floatCoverMap: Record<string, FgTileCode> = {};
+          const floatDoorMap: Record<string, LevelDoorTarget> = {};
+          for (const c of activeSel.cells) {
+            const dk = tileKey(activeSel.x + c.rx, activeSel.y + c.ry);
+            if (c.fg) floatFgMap[dk] = c.fg;
+            if (c.bg) floatBgMap[dk] = c.bg;
+            if (c.cover) floatCoverMap[dk] = c.cover;
+            if (c.fg === 'ld' && c.doorTarget) floatDoorMap[dk] = c.doorTarget;
+          }
+
+          const floatBgOpts = {
+            lowSpec,
+            solidTiles: floatFgMap,
+            fgTiles: floatCoverMap,
+          };
+
+          ctx.globalAlpha = 0.92;
+          for (const c of activeSel.cells) {
+            if (!c.bg) continue;
+            const dx = activeSel.x + c.rx;
+            const dy = activeSel.y + c.ry;
+            if (dx < minVisX - 1 || dx > maxVisX + 1 || dy < minVisY - 1 || dy > maxVisY + 1) continue;
+            drawBgTile(ctx, floatBgMap, dx, dy, c.bg, floatBgOpts);
+          }
+          for (const c of activeSel.cells) {
+            if (!c.fg) continue;
+            const dx = activeSel.x + c.rx;
+            const dy = activeSel.y + c.ry;
+            if (dx < minVisX - 1 || dx > maxVisX + 1 || dy < minVisY - 1 || dy > maxVisY + 1) continue;
+            const dk = tileKey(dx, dy);
+            drawTile(ctx, floatFgMap, dx, dy, c.fg, elapsedTime, {
+              lowSpec,
+              fgTiles: floatCoverMap,
+              doorTargets: floatDoorMap,
+              doorPreviewTitle: c.fg === 'ld' ? floatDoorMap[dk]?.levelTitle : undefined,
+            });
+          }
+          for (const c of activeSel.cells) {
+            if (!c.cover) continue;
+            const dx = activeSel.x + c.rx;
+            const dy = activeSel.y + c.ry;
+            if (dx < minVisX - 1 || dx > maxVisX + 1 || dy < minVisY - 1 || dy > maxVisY + 1) continue;
+            drawFgTile(ctx, floatFgMap, floatCoverMap, dx, dy, c.cover, elapsedTime, {
+              alpha: 0.72,
               lowSpec,
               editorOverlay: true,
             });
-          } else if (isBgTileCode(tool)) {
-            ctx.globalAlpha = 0.58;
-            drawBgTile(ctx, bgTilesRef.current, cell.x, cell.y, tool, bgRenderOpts);
-            ctx.globalAlpha = 1;
-          } else {
-            ctx.globalAlpha = tool === 'ld' ? 0.78 : 0.48;
-            drawTile(ctx, tilesRef.current, cell.x, cell.y, tool, elapsedTime, {
-              lowSpec,
-              fgTiles: fgTilesRef.current,
-              doorPreviewTitle: tool === 'ld' ? activeDoorTargetRef.current?.levelTitle : undefined,
-            });
-            ctx.globalAlpha = 1;
           }
+          ctx.globalAlpha = 1;
         }
 
-        const boxX = footprint.minX * TILE_SIZE;
-        const boxY = footprint.minY * TILE_SIZE;
-        const boxW = (footprint.maxX - footprint.minX + 1) * TILE_SIZE;
-        const boxH = (footprint.maxY - footprint.minY + 1) * TILE_SIZE;
-        const allBlocked =
-          tool !== 'erase' && footprint.cells.length > 0 && blockedCount === footprint.cells.length;
+        // Selection marquee box
+        const sx = activeSel.x * TILE_SIZE;
+        const sy = activeSel.y * TILE_SIZE;
+        const sw = activeSel.w * TILE_SIZE;
+        const sh = activeSel.h * TILE_SIZE;
 
-        // Subtle inner grid dividers for multi-tile brushes
-        if (effectiveSize > 1) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          for (let x = footprint.minX + 1; x <= footprint.maxX; x++) {
-            ctx.moveTo(x * TILE_SIZE + 0.5, boxY);
-            ctx.lineTo(x * TILE_SIZE + 0.5, boxY + boxH);
-          }
-          for (let y = footprint.minY + 1; y <= footprint.maxY; y++) {
-            ctx.moveTo(boxX, y * TILE_SIZE + 0.5);
-            ctx.lineTo(boxX + boxW, y * TILE_SIZE + 0.5);
-          }
-          ctx.stroke();
-        }
+        ctx.fillStyle = activeSel.floating
+          ? 'rgba(251, 191, 36, 0.12)'
+          : 'rgba(56, 189, 248, 0.13)';
+        ctx.fillRect(sx, sy, sw, sh);
 
-        ctx.strokeStyle =
-          tool === 'erase' || allBlocked
-            ? '#fb7185'
-            : isFgTileCode(tool) || tool === 'ld'
-            ? '#a78bfa'
-            : isBgTileCode(tool)
-            ? '#38bdf8'
-            : '#34d399';
+        // Dark contrast under-stroke + marching-ants dashed border
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(sx + 1, sy + 1, sw - 2, sh - 2);
+
+        ctx.setLineDash([6, 4]);
+        ctx.lineDashOffset = lowSpec ? 0 : -(elapsedTime * 28);
+        ctx.strokeStyle = activeSel.floating ? '#fbbf24' : '#38bdf8';
         ctx.lineWidth = 2;
-        ctx.strokeRect(boxX + 1, boxY + 1, boxW - 2, boxH - 2);
+        ctx.strokeRect(sx + 1, sy + 1, sw - 2, sh - 2);
+        ctx.setLineDash([]);
 
-        // Compact brush dimension badge on multi-tile footprints
-        if (effectiveSize > 1) {
-          const label = `${effectiveSize}×${effectiveSize}`;
-          ctx.font = '700 10px "Plus Jakarta Sans", system-ui, sans-serif';
-          const tw = ctx.measureText(label).width;
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
-          ctx.fillRect(boxX + 3, boxY + 3, tw + 8, 15);
-          ctx.fillStyle = '#f8fafc';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(label, boxX + 7, boxY + 10.5);
-        }
+        // Crisp corner handles
+        const handleSize = 6;
+        ctx.fillStyle = activeSel.floating ? '#fbbf24' : '#38bdf8';
+        ctx.fillRect(sx - 2, sy - 2, handleSize, handleSize);
+        ctx.fillRect(sx + sw - handleSize + 2, sy - 2, handleSize, handleSize);
+        ctx.fillRect(sx - 2, sy + sh - handleSize + 2, handleSize, handleSize);
+        ctx.fillRect(sx + sw - handleSize + 2, sy + sh - handleSize + 2, handleSize, handleSize);
+
+        // Top-left compact selection pill
+        const badgeText = activeSel.floating
+          ? `Moving ${activeSel.w}×${activeSel.h} · Enter to place`
+          : `${activeSel.w}×${activeSel.h} · Drag to move`;
+        ctx.font = '700 10px "Plus Jakarta Sans", system-ui, sans-serif';
+        const tw = ctx.measureText(badgeText).width;
+        const badgeY = sy >= 22 ? sy - 20 : sy + 4;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
+        ctx.fillRect(sx + 2, badgeY, tw + 10, 16);
+        ctx.strokeStyle = activeSel.floating ? 'rgba(251, 191, 36, 0.7)' : 'rgba(56, 189, 248, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx + 2.5, badgeY + 0.5, tw + 9, 15);
+        ctx.fillStyle = activeSel.floating ? '#fde68a' : '#bae6fd';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, sx + 7, badgeY + 8);
+
         ctx.restore();
+      }
+
+      // Pass 5: Draw local hover preview in Build Mode on top of all layers (supports 1x1–7x7 brushes)
+      const hoverInsideActiveSel =
+        Boolean(activeSel) &&
+        Boolean(hoverTileRef.current) &&
+        hoverTileRef.current!.x >= activeSel!.x &&
+        hoverTileRef.current!.x < activeSel!.x + activeSel!.w &&
+        hoverTileRef.current!.y >= activeSel!.y &&
+        hoverTileRef.current!.y < activeSel!.y + activeSel!.h;
+
+      if (
+        modeRef.current === 'build' &&
+        canEditRef.current &&
+        hoverTileRef.current &&
+        !(selectedToolRef.current === 'select' && (hoverInsideActiveSel || pointerStateRef.current.selectMode !== 'none'))
+      ) {
+        const hx = hoverTileRef.current.x;
+        const hy = hoverTileRef.current.y;
+        const tool = selectedToolRef.current;
+
+        if (tool === 'select') {
+          const px = hx * TILE_SIZE;
+          const py = hy * TILE_SIZE;
+          ctx.save();
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.8;
+          ctx.strokeRect(px + 1, py + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+          ctx.restore();
+        } else {
+          const effectiveSize = getEffectiveBrushSize(tool, brushSizeRef.current);
+          const footprint = getBrushFootprint(
+            hx,
+            hy,
+            effectiveSize,
+            levelWidthRef.current,
+            levelHeightRef.current
+          );
+
+          let blockedCount = 0;
+          ctx.save();
+          for (const cell of footprint.cells) {
+            const px = cell.x * TILE_SIZE;
+            const py = cell.y * TILE_SIZE;
+            const cellKey = tileKey(cell.x, cell.y);
+            const isBlocked =
+              tool !== 'erase' &&
+              ((isBgTileCode(tool) && blocksBackgroundTile(tilesRef.current[cellKey])) ||
+                (isFgTileCode(tool) && isSolidTile(tilesRef.current[cellKey])) ||
+                (!isBgTileCode(tool) &&
+                  !isFgTileCode(tool) &&
+                  ((blocksBackgroundTile(tool) && Boolean(bgTilesRef.current[cellKey])) ||
+                    (isSolidTile(tool) && Boolean(fgTilesRef.current[cellKey])))));
+            if (isBlocked) blockedCount += 1;
+
+            if (tool === 'erase') {
+              ctx.fillStyle = 'rgba(244, 63, 94, 0.24)';
+              ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+            } else if (isBlocked) {
+              ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
+              ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+              ctx.strokeStyle = '#fb7185';
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.moveTo(px + 7, py + 7);
+              ctx.lineTo(px + TILE_SIZE - 7, py + TILE_SIZE - 7);
+              ctx.moveTo(px + TILE_SIZE - 7, py + 7);
+              ctx.lineTo(px + 7, py + TILE_SIZE - 7);
+              ctx.stroke();
+            } else if (isFgTileCode(tool)) {
+              drawFgTile(ctx, tilesRef.current, fgTilesRef.current, cell.x, cell.y, tool, elapsedTime, {
+                alpha: 0.56,
+                lowSpec,
+                editorOverlay: true,
+              });
+            } else if (isBgTileCode(tool)) {
+              ctx.globalAlpha = 0.58;
+              drawBgTile(ctx, bgTilesRef.current, cell.x, cell.y, tool, bgRenderOpts);
+              ctx.globalAlpha = 1;
+            } else {
+              ctx.globalAlpha = tool === 'ld' ? 0.78 : 0.48;
+              drawTile(ctx, tilesRef.current, cell.x, cell.y, tool, elapsedTime, {
+                lowSpec,
+                fgTiles: fgTilesRef.current,
+                doorPreviewTitle: tool === 'ld' ? activeDoorTargetRef.current?.levelTitle : undefined,
+              });
+              ctx.globalAlpha = 1;
+            }
+          }
+
+          const boxX = footprint.minX * TILE_SIZE;
+          const boxY = footprint.minY * TILE_SIZE;
+          const boxW = (footprint.maxX - footprint.minX + 1) * TILE_SIZE;
+          const boxH = (footprint.maxY - footprint.minY + 1) * TILE_SIZE;
+          const allBlocked =
+            tool !== 'erase' && footprint.cells.length > 0 && blockedCount === footprint.cells.length;
+
+          // Subtle inner grid dividers for multi-tile brushes
+          if (effectiveSize > 1) {
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            for (let x = footprint.minX + 1; x <= footprint.maxX; x++) {
+              ctx.moveTo(x * TILE_SIZE + 0.5, boxY);
+              ctx.lineTo(x * TILE_SIZE + 0.5, boxY + boxH);
+            }
+            for (let y = footprint.minY + 1; y <= footprint.maxY; y++) {
+              ctx.moveTo(boxX, y * TILE_SIZE + 0.5);
+              ctx.lineTo(boxX + boxW, y * TILE_SIZE + 0.5);
+            }
+            ctx.stroke();
+          }
+
+          ctx.strokeStyle =
+            tool === 'erase' || allBlocked
+              ? '#fb7185'
+              : isFgTileCode(tool) || tool === 'ld'
+              ? '#a78bfa'
+              : isBgTileCode(tool)
+              ? '#38bdf8'
+              : '#34d399';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(boxX + 1, boxY + 1, boxW - 2, boxH - 2);
+
+          // Compact brush dimension badge on multi-tile footprints
+          if (effectiveSize > 1) {
+            const label = `${effectiveSize}×${effectiveSize}`;
+            ctx.font = '700 10px "Plus Jakarta Sans", system-ui, sans-serif';
+            const tw = ctx.measureText(label).width;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+            ctx.fillRect(boxX + 3, boxY + 3, tw + 8, 15);
+            ctx.fillStyle = '#f8fafc';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, boxX + 7, boxY + 10.5);
+          }
+          ctx.restore();
+        }
       }
 
       ctx.restore();
@@ -3460,6 +4306,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     return { x: tx, y: ty };
   };
 
+  const getClampedTileFromEvent = (e: React.PointerEvent<HTMLElement>) => {
+    const pt = getWorldPointFromEvent(e);
+    if (!pt) return null;
+    const maxW = levelWidthRef.current;
+    const maxH = levelHeightRef.current;
+    const tx = Math.max(0, Math.min(maxW - 1, Math.floor(pt.x / TILE_SIZE)));
+    const ty = Math.max(0, Math.min(maxH - 1, Math.floor(pt.y / TILE_SIZE)));
+    return { x: tx, y: ty };
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
     const worldPt = getWorldPointFromEvent(e);
     if (worldPt) {
@@ -3486,6 +4342,72 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
 
     if (!canEditRef.current) return;
+
+    // Area Select & Move tool
+    if (selectedToolRef.current === 'select') {
+      if (e.button === 2) {
+        if (selectionRef.current) {
+          cancelFloatingSelection(!selectionRef.current.floating);
+        }
+        return;
+      }
+      if (e.button !== 0) return;
+
+      const tile = getTileFromEvent(e);
+      const sel = selectionRef.current;
+
+      // Check if clicking inside existing selection -> lift & drag-move it
+      if (
+        sel &&
+        tile &&
+        tile.x >= sel.x &&
+        tile.x < sel.x + sel.w &&
+        tile.y >= sel.y &&
+        tile.y < sel.y + sel.h
+      ) {
+        if (!sel.floating && !liftSelectionIfNeeded()) {
+          return;
+        }
+        ps.selectMode = 'move';
+        ps.grabOffsetX = tile.x - sel.x;
+        ps.grabOffsetY = tile.y - sel.y;
+        e.currentTarget.style.cursor = 'grabbing';
+        return;
+      }
+
+      // Clicking outside existing selection -> commit if floating, then start new marquee if on the map
+      const wasFloating = Boolean(sel?.floating);
+      if (sel) {
+        commitFloatingSelection({ keepSelection: false, persistNow: true });
+      }
+      if (!tile) return;
+
+      if (wasFloating) {
+        // Allow click-outside to simply drop/place without immediately creating a 1×1 box unless dragged
+        ps.selectMode = 'marquee';
+        ps.selectAnchorX = tile.x;
+        ps.selectAnchorY = tile.y;
+        ps.lastPaintedKey = '__drop_outside__';
+        return;
+      }
+
+      ps.selectMode = 'marquee';
+      ps.selectAnchorX = tile.x;
+      ps.selectAnchorY = tile.y;
+      selectionRef.current = {
+        origX: tile.x,
+        origY: tile.y,
+        x: tile.x,
+        y: tile.y,
+        w: 1,
+        h: 1,
+        floating: false,
+        cells: [],
+      };
+      syncSelectionUi();
+      return;
+    }
+
     const tile = getTileFromEvent(e);
     if (!tile) return;
 
@@ -3524,7 +4446,71 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       return;
     }
 
-    if (modeRef.current !== 'build' || !canEditRef.current || !tile) return;
+    if (modeRef.current !== 'build' || !canEditRef.current) {
+      e.currentTarget.style.cursor = '';
+      return;
+    }
+
+    if (selectedToolRef.current === 'select') {
+      if (ps.selectMode === 'marquee') {
+        const clamped = getClampedTileFromEvent(e);
+        if (!clamped) return;
+        if (
+          ps.lastPaintedKey === '__drop_outside__' &&
+          clamped.x === ps.selectAnchorX &&
+          clamped.y === ps.selectAnchorY
+        ) {
+          return;
+        }
+        ps.lastPaintedKey = null;
+        const minX = Math.min(ps.selectAnchorX, clamped.x);
+        const minY = Math.min(ps.selectAnchorY, clamped.y);
+        const maxX = Math.max(ps.selectAnchorX, clamped.x);
+        const maxY = Math.max(ps.selectAnchorY, clamped.y);
+        selectionRef.current = {
+          origX: minX,
+          origY: minY,
+          x: minX,
+          y: minY,
+          w: maxX - minX + 1,
+          h: maxY - minY + 1,
+          floating: false,
+          cells: [],
+        };
+        e.currentTarget.style.cursor = 'crosshair';
+        return;
+      }
+
+      if (ps.selectMode === 'move' && selectionRef.current) {
+        const clamped = getClampedTileFromEvent(e);
+        if (!clamped) return;
+        const sel = selectionRef.current;
+        const maxX = Math.max(0, levelWidthRef.current - sel.w);
+        const maxY = Math.max(0, levelHeightRef.current - sel.h);
+        const nextX = Math.max(0, Math.min(maxX, clamped.x - ps.grabOffsetX));
+        const nextY = Math.max(0, Math.min(maxY, clamped.y - ps.grabOffsetY));
+        if (nextX !== sel.x || nextY !== sel.y) {
+          sel.x = nextX;
+          sel.y = nextY;
+        }
+        e.currentTarget.style.cursor = 'grabbing';
+        return;
+      }
+
+      const sel = selectionRef.current;
+      const insideSel =
+        Boolean(sel) &&
+        Boolean(tile) &&
+        tile!.x >= sel!.x &&
+        tile!.x < sel!.x + sel!.w &&
+        tile!.y >= sel!.y &&
+        tile!.y < sel!.y + sel!.h;
+      e.currentTarget.style.cursor = insideSel ? 'grab' : '';
+      return;
+    }
+
+    e.currentTarget.style.cursor = '';
+    if (!tile) return;
     const key = tileKey(tile.x, tile.y);
     if (key === ps.lastPaintedKey) return;
 
@@ -3537,15 +4523,23 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e?: React.PointerEvent<HTMLElement>) => {
     const ps = pointerStateRef.current;
     const wasEditing = ps.painting || ps.erasing;
+    const prevSelectMode = ps.selectMode;
     ps.painting = false;
     ps.erasing = false;
     ps.panning = false;
+    ps.selectMode = 'none';
     ps.lastPaintedKey = null;
     strokeVisitedCellsRef.current.clear();
     commitActiveUndoBatch();
+    if (e?.currentTarget) {
+      e.currentTarget.style.cursor = '';
+    }
+    if (prevSelectMode !== 'none') {
+      syncSelectionUi();
+    }
     if (wasEditing && localDirtyRef.current && canEditRef.current) {
       void persistTilesNow();
     }
@@ -3553,6 +4547,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLElement>) => {
     if (modeRef.current !== 'build' || !canEditRef.current) return;
+    if (selectedToolRef.current === 'select') return;
     if (Math.abs(e.deltaY) < 4) return;
     const now = performance.now();
     if (now - lastWheelBrushRef.current < 70) return;
@@ -3614,6 +4609,44 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           >
             <div ref={noGpuTilesRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
             <div ref={noGpuRemotesRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+            <div
+              ref={noGpuSelectionGhostRef}
+              style={{
+                display: 'none',
+                position: 'absolute',
+                boxSizing: 'border-box',
+                pointerEvents: 'none',
+                zIndex: 4,
+                border: '1px dashed rgba(148, 163, 184, 0.75)',
+                backgroundColor: 'rgba(15, 23, 42, 0.24)',
+              }}
+            />
+            <div
+              ref={noGpuSelectionPreviewRef}
+              style={{
+                display: 'none',
+                position: 'absolute',
+                pointerEvents: 'none',
+                zIndex: 5,
+                opacity: 0.92,
+              }}
+            />
+            <div
+              ref={noGpuSelectionBoxRef}
+              style={{
+                display: 'none',
+                position: 'absolute',
+                boxSizing: 'border-box',
+                pointerEvents: 'none',
+                zIndex: 6,
+                padding: '2px 5px',
+                fontSize: '10px',
+                fontWeight: 700,
+                lineHeight: '13px',
+                color: '#f8fafc',
+                textShadow: '0 1px 2px #0f172a',
+              }}
+            />
             <div
               ref={noGpuHoverRef}
               style={{
@@ -3983,10 +5016,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   ))}
                 </div>
 
-                <div className="hidden lg:flex items-center gap-2 text-[11px] text-slate-400 font-mono-num">
+                <div className="hidden xl:flex items-center gap-2 text-[11px] text-slate-400 font-mono-num">
                   <span>Drag Paint</span>
                   <span aria-hidden="true">·</span>
-                  <span>Right-Click Erase</span>
+                  <span>M Select</span>
                   <span aria-hidden="true">·</span>
                   <span>[ / ] Brush</span>
                   <span aria-hidden="true">·</span>
@@ -4018,7 +5051,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                       }
                       title={
                         SINGLE_TILE_ONLY_TOOLS.has(selectedTool)
-                          ? `This special block always places 1×1 (brush saved at ${brushSize}×${brushSize})`
+                          ? `This tool does not use multi-tile brushes (saved at ${brushSize}×${brushSize})`
                           : 'Click to cycle brush sizes (1×1, 2×2, 3×3, 5×5, 7×7)'
                       }
                       className="flex items-center gap-1 px-2 py-1 text-[11px] font-mono-num font-semibold border-x border-slate-800 hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
@@ -4104,6 +5137,19 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   )}
                   <button
                     type="button"
+                    onClick={() => setSelectedTool('select')}
+                    title="Select & Move Area (M or V)"
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      selectedTool === 'select'
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <BoxSelect className="w-3.5 h-3.5" />
+                    <span>Select</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleUndo}
                     title="Undo (Ctrl+Z)"
                     className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
@@ -4126,6 +5172,95 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   </button>
                 </div>
               </div>
+
+              {selectedTool === 'select' && (
+                <div
+                  className={`flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl border text-xs ${
+                    selectionUi?.floating
+                      ? 'bg-amber-950/75 border-amber-400/50'
+                      : 'bg-sky-950/75 border-sky-400/45'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {selectionUi?.floating ? (
+                      <Move className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    ) : (
+                      <BoxSelect className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                    )}
+                    {selectionUi ? (
+                      <span
+                        className={`font-semibold truncate ${
+                          selectionUi.floating ? 'text-amber-100' : 'text-sky-100'
+                        }`}
+                      >
+                        {selectionUi.floating ? 'Moving' : 'Selected'}{' '}
+                        <strong className="font-mono-num text-white">
+                          {selectionUi.w}×{selectionUi.h}
+                        </strong>{' '}
+                        <span className="text-slate-300 font-normal">
+                          ({selectionUi.tileCount} {selectionUi.tileCount === 1 ? 'block' : 'blocks'}) ·{' '}
+                          {selectionUi.floating
+                            ? 'Drag or Arrow keys to position · Enter to place · Esc to cancel'
+                            : 'Drag inside box or use Arrow keys to move · Del to clear'}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="text-sky-100 font-medium truncate">
+                        Drag across the map to select an area, then drag inside the box (or use Arrow keys) to move it.
+                      </span>
+                    )}
+                  </div>
+                  {selectionUi && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {selectionUi.floating && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitFloatingSelection({ keepSelection: true, persistNow: true })
+                            }
+                            title="Place moved blocks (Enter)"
+                            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>Place</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => cancelFloatingSelection(false)}
+                            title="Cancel move and return blocks (Esc)"
+                            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-[11px] transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Revert</span>
+                          </button>
+                        </>
+                      )}
+                      {selectionUi.tileCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={deleteSelectedArea}
+                          title="Delete selected blocks (Del)"
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-200 font-semibold text-[11px] transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      )}
+                      {!selectionUi.floating && (
+                        <button
+                          type="button"
+                          onClick={() => cancelFloatingSelection(true)}
+                          title="Clear selection (Esc)"
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-[11px] transition-colors cursor-pointer"
+                        >
+                          Deselect
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {selectedTool === 'ld' && (
                 <div className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-violet-950/80 border border-violet-400/50 text-xs">
