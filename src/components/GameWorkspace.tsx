@@ -71,7 +71,7 @@ import {
   updateLevelSettings,
   updateLevelWidth,
 } from '../lib/levelService';
-import { MultiplayerSession, TransportMode } from '../lib/multiplayer';
+import { MultiplayerSession, SquirtEvent, TransportMode } from '../lib/multiplayer';
 import { PerfMode } from '../lib/preferences';
 import {
   NO_GPU_SKY_COLORS,
@@ -100,6 +100,7 @@ import {
   Share2,
   Sparkles,
   Timer,
+  TimerOff,
   Trophy,
   Undo2,
   Unlock,
@@ -115,6 +116,7 @@ interface GameWorkspaceProps {
   startInPlayMode: boolean;
   perfMode: PerfMode;
   squirtGunEnabled?: boolean;
+  ignoreTimeLimit?: boolean;
   adminMenuOpen?: boolean;
   activeDoorTarget?: LevelDoorTarget | null;
   onOpenAdminMenu?: () => void;
@@ -198,6 +200,9 @@ interface WaterDrop {
   life: number;
   maxLife: number;
   radius: number;
+  ownerUid: string;
+  gravX: number;
+  gravY: number;
 }
 
 function drawSquirtGun(
@@ -299,6 +304,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   startInPlayMode,
   perfMode,
   squirtGunEnabled = false,
+  ignoreTimeLimit = false,
   adminMenuOpen = false,
   activeDoorTarget = null,
   onOpenAdminMenu,
@@ -386,12 +392,15 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   });
   const activeDoorTargetRef = useRef<LevelDoorTarget | null>(activeDoorTarget);
   const squirtGunEnabledRef = useRef<boolean>(squirtGunEnabled);
+  const ignoreTimeLimitRef = useRef<boolean>(ignoreTimeLimit);
   const adminMenuOpenRef = useRef<boolean>(adminMenuOpen);
   const onWarpToLevelRef = useRef(onWarpToLevel);
   const warpingRef = useRef<boolean>(false);
   const mouseWorldRef = useRef<{ x: number; y: number } | null>(null);
   const waterDropsRef = useRef<WaterDrop[]>([]);
   const squirtRecoilRef = useRef<number>(0);
+  const lastWaterKbAtRef = useRef<number>(0);
+  const lastRemoteSplashSoundRef = useRef<number>(0);
 
   const fgAlphaMapRef = useRef<Map<string, number>>(new Map());
   const totalCoinsRef = useRef<number>(
@@ -503,6 +512,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   useEffect(() => {
     squirtGunEnabledRef.current = squirtGunEnabled;
   }, [squirtGunEnabled]);
+  useEffect(() => {
+    ignoreTimeLimitRef.current = ignoreTimeLimit;
+    if (ignoreTimeLimit && playerRef.current.failed) {
+      playerRef.current.failed = false;
+      setHud((prev) => (prev.failed ? { ...prev, failed: false } : prev));
+    }
+  }, [ignoreTimeLimit]);
   useEffect(() => {
     adminMenuOpenRef.current = adminMenuOpen;
     if (adminMenuOpen) {
@@ -1157,6 +1173,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const handleGoalReached = useCallback(
     async (finishTimeSec: number) => {
+      // Skip submitting a timed fastest-clear record if the admin bypassed the level timer
+      if (
+        ignoreTimeLimitRef.current &&
+        timeLimitSecRef.current != null &&
+        timeLimitSecRef.current > 0
+      ) {
+        return;
+      }
       const clearMs = Math.max(100, Math.round(finishTimeSec * 1000));
       if (isLocalOnlyLevelId(initialLevel.id)) {
         setLevelMeta((prev) => {
@@ -1451,6 +1475,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         transportRef.current = nextTransport;
         setTransport(nextTransport);
       },
+      onPlayerSquirt: (ev: SquirtEvent) => {
+        spawnWaterBurstRef.current?.(
+          ev.x,
+          ev.y,
+          ev.angle,
+          ev.vx,
+          ev.vy,
+          ev.gravX,
+          ev.gravY,
+          ev.uid
+        );
+      },
     });
     mpSessionRef.current = session;
 
@@ -1644,22 +1680,164 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
   }, []);
 
+  const spawnWaterBurst = useCallback(
+    (
+      originX: number,
+      originY: number,
+      aimAngle: number,
+      inheritedVx: number,
+      inheritedVy: number,
+      gravX: number,
+      gravY: number,
+      ownerUid: string
+    ) => {
+      const dropCount = lowSpec || noGpu ? 4 : 6;
+      const maxDrops = lowSpec || noGpu ? 32 : 84;
+
+      for (let i = 0; i < dropCount; i++) {
+        const spread = (Math.random() - 0.5) * 0.28;
+        const speed = 360 + Math.random() * 140;
+        const angle = aimAngle + spread;
+        const maxLife = 0.85 + Math.random() * 0.45;
+        waterDropsRef.current.push({
+          x: originX + (Math.random() - 0.5) * 3,
+          y: originY + (Math.random() - 0.5) * 3,
+          vx: Math.cos(angle) * speed + inheritedVx * 0.2,
+          vy: Math.sin(angle) * speed + inheritedVy * 0.2,
+          life: maxLife,
+          maxLife,
+          radius: 2.6 + Math.random() * 1.8,
+          ownerUid,
+          gravX,
+          gravY,
+        });
+      }
+
+      if (waterDropsRef.current.length > maxDrops) {
+        waterDropsRef.current.splice(0, waterDropsRef.current.length - maxDrops);
+      }
+
+      if (!noGpu) {
+        spawnParticles(
+          particlesRef.current,
+          originX,
+          originY,
+          lowSpec ? 2 : 4,
+          '#bae6fd',
+          80,
+          2.0
+        );
+      }
+    },
+    [lowSpec, noGpu]
+  );
+
+  const spawnWaterBurstRef = useRef(spawnWaterBurst);
+  useEffect(() => {
+    spawnWaterBurstRef.current = spawnWaterBurst;
+  }, [spawnWaterBurst]);
+
   const stepWaterDrops = useCallback(
     (dt: number, player: LocalPlayer) => {
       const drops = waterDropsRef.current;
       if (drops.length === 0) return;
       const worldW = levelWidthRef.current * TILE_SIZE;
       const worldH = LEVEL_HEIGHT * TILE_SIZE;
-      const gravAccelX = player.gravX * 520;
-      const gravAccelY = player.gravY * 520;
+      const now = performance.now();
+      const canHitLocal =
+        modeRef.current === 'play' && !player.finished && !player.failed;
 
       for (let i = drops.length - 1; i >= 0; i--) {
         const d = drops[i];
-        d.vx += gravAccelX * dt;
-        d.vy += gravAccelY * dt;
+        d.vx += d.gravX * 520 * dt;
+        d.vy += d.gravY * 520 * dt;
         d.x += d.vx * dt;
         d.y += d.vy * dt;
         d.life -= dt;
+
+        // Check hit on local player from another player's squirt gun -> apply knockback!
+        if (
+          canHitLocal &&
+          d.ownerUid !== profile.uid &&
+          Math.abs(d.x - player.x) <= player.halfW + 7 &&
+          Math.abs(d.y - player.y) <= player.halfH + 7
+        ) {
+          const speed = Math.hypot(d.vx, d.vy) || 1;
+          const nx = d.vx / speed;
+          const ny = d.vy / speed;
+          const freshBurst = now - lastWaterKbAtRef.current > 95;
+          const push = freshBurst ? 140 : 36;
+          const lift = freshBurst ? 110 : 24;
+
+          const nextVx = player.vx + nx * push - player.gravX * lift;
+          const nextVy = player.vy + ny * push - player.gravY * lift;
+          const maxKb = 460;
+          player.vx =
+            Math.abs(nextVx) > maxKb && Math.abs(nextVx) > Math.abs(player.vx)
+              ? Math.sign(nextVx) * maxKb
+              : nextVx;
+          player.vy =
+            Math.abs(nextVy) > maxKb && Math.abs(nextVy) > Math.abs(player.vy)
+              ? Math.sign(nextVy) * maxKb
+              : nextVy;
+
+          if (freshBurst) {
+            player.grounded = false;
+            player.squashX = 0.84;
+            player.squashY = 1.16;
+            if (!lowSpec && !noGpu) {
+              cameraRef.current.shake = Math.max(cameraRef.current.shake, 2.5);
+            }
+            soundFX.playWaterHit();
+            lastWaterKbAtRef.current = now;
+          }
+
+          if (!noGpu) {
+            spawnParticles(
+              particlesRef.current,
+              d.x,
+              d.y,
+              lowSpec ? 2 : 5,
+              '#7dd3fc',
+              115,
+              2.6
+            );
+          }
+          drops.splice(i, 1);
+          continue;
+        }
+
+        // Visual hit feedback when drops splash onto remote players in Play Mode
+        let hitRemote = false;
+        for (const [uid, peer] of remotePlayersRef.current) {
+          if (uid === d.ownerUid || peer.mode !== 'play') continue;
+          const vis = remoteVisualsRef.current.get(uid);
+          const rx = vis ? vis.x : peer.x;
+          const ry = vis ? vis.y : peer.y;
+          if (Math.abs(d.x - rx) <= 18 && Math.abs(d.y - ry) <= 20) {
+            hitRemote = true;
+            if (!noGpu) {
+              spawnParticles(
+                particlesRef.current,
+                d.x,
+                d.y,
+                lowSpec ? 2 : 5,
+                '#7dd3fc',
+                110,
+                2.5
+              );
+            }
+            if (d.ownerUid === profile.uid && now - lastRemoteSplashSoundRef.current > 95) {
+              lastRemoteSplashSoundRef.current = now;
+              soundFX.playWaterHit();
+            }
+            break;
+          }
+        }
+        if (hitRemote) {
+          drops.splice(i, 1);
+          continue;
+        }
 
         const tx = Math.floor(d.x / TILE_SIZE);
         const ty = Math.floor(d.y / TILE_SIZE);
@@ -1682,7 +1860,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
     },
-    [lowSpec, noGpu]
+    [lowSpec, noGpu, profile.uid]
   );
 
   const squirtWaterBurst = useCallback(
@@ -1700,43 +1878,28 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       const nozzleX = player.x + Math.cos(aimAngle) * 18;
       const nozzleY = player.y + Math.sin(aimAngle) * 18;
-      const dropCount = lowSpec || noGpu ? 4 : 6;
-      const maxDrops = lowSpec || noGpu ? 24 : 64;
-
-      for (let i = 0; i < dropCount; i++) {
-        const spread = (Math.random() - 0.5) * 0.28;
-        const speed = 360 + Math.random() * 140;
-        const angle = aimAngle + spread;
-        const maxLife = 0.85 + Math.random() * 0.45;
-        waterDropsRef.current.push({
-          x: nozzleX + (Math.random() - 0.5) * 3,
-          y: nozzleY + (Math.random() - 0.5) * 3,
-          vx: Math.cos(angle) * speed + player.vx * 0.2,
-          vy: Math.sin(angle) * speed + player.vy * 0.2,
-          life: maxLife,
-          maxLife,
-          radius: 2.6 + Math.random() * 1.8,
-        });
-      }
-
-      if (waterDropsRef.current.length > maxDrops) {
-        waterDropsRef.current.splice(0, waterDropsRef.current.length - maxDrops);
-      }
-
-      if (!noGpu) {
-        spawnParticles(
-          particlesRef.current,
-          nozzleX,
-          nozzleY,
-          lowSpec ? 2 : 4,
-          '#bae6fd',
-          80,
-          2.0
-        );
-      }
+      spawnWaterBurst(
+        nozzleX,
+        nozzleY,
+        aimAngle,
+        player.vx,
+        player.vy,
+        player.gravX,
+        player.gravY,
+        profile.uid
+      );
+      mpSessionRef.current?.sendSquirt({
+        x: nozzleX,
+        y: nozzleY,
+        angle: aimAngle,
+        vx: player.vx,
+        vy: player.vy,
+        gravX: player.gravX,
+        gravY: player.gravY,
+      });
       soundFX.playSquirt();
     },
-    [lowSpec, noGpu]
+    [profile.uid, spawnWaterBurst]
   );
 
   // Isolated Game Loop:
@@ -1826,7 +1989,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               requireAllCoins: requireAllCoinsRef.current,
               allowDoubleJump: allowDoubleJumpRef.current,
               totalCoins: totalCoinsRef.current,
-              timeLimitSec: timeLimitSecRef.current,
+              timeLimitSec: ignoreTimeLimitRef.current ? null : timeLimitSecRef.current,
               levelWidth: levelWidthRef.current,
             }
           );
@@ -1845,7 +2008,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           }
 
           checkPlayerInLevelDoor(player);
-          stepWaterDrops(dt, player);
           squirtRecoilRef.current = Math.max(0, squirtRecoilRef.current - dt * 8);
 
           const targetCamX = Math.max(0, Math.min(worldW - w, player.x - w * 0.5));
@@ -1878,6 +2040,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           cam.y = Math.max(-h * 0.5, Math.min(worldH - h * 0.5, cam.y));
         }
 
+        stepWaterDrops(dt, player);
+
+        const localSquirtAngle = mouseWorldRef.current
+          ? Math.atan2(mouseWorldRef.current.y - player.y, mouseWorldRef.current.x - player.x)
+          : player.facing === 1
+          ? 0
+          : Math.PI;
+
         // Broadcast multiplayer presence
         mpSessionRef.current?.sendPlayerState({
           mode: modeRef.current,
@@ -1893,6 +2063,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           cursorTileX: modeRef.current === 'build' ? hoverTileRef.current?.x ?? null : null,
           cursorTileY: modeRef.current === 'build' ? hoverTileRef.current?.y ?? null : null,
           selectedTile: selectedToolRef.current,
+          squirtGun: squirtGunEnabledRef.current,
+          squirtAngle: localSquirtAngle,
         });
 
         // Sky color (flat solid color, zero gradients)
@@ -1967,26 +2139,43 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           localPlayerEl.style.display = 'none';
         }
 
-        // Pure CPU HTML/DOM rendering for Squirt Gun & Water Drops (zero CSS transforms)
-        if (modeRef.current === 'play' && (squirtGunEnabledRef.current || waterDropsRef.current.length > 0)) {
+        // Pure CPU HTML/DOM rendering for Squirt Guns & Water Drops (zero CSS transforms)
+        const hasRemoteGun = Array.from(remotePlayersRef.current.values()).some(
+          (p) => p.mode === 'play' && p.squirtGun
+        );
+        const showLocalGun = modeRef.current === 'play' && squirtGunEnabledRef.current;
+        if (showLocalGun || hasRemoteGun || waterDropsRef.current.length > 0) {
           const frag = document.createDocumentFragment();
-          if (squirtGunEnabledRef.current) {
-            const aimTarget = mouseWorldRef.current;
-            const aimAngle = aimTarget
-              ? Math.atan2(aimTarget.y - player.y, aimTarget.x - player.x)
-              : player.facing === 1
-              ? 0
-              : Math.PI;
+          const appendGun = (gx: number, gy: number, angle: number) => {
             const gunEl = document.createElement('div');
             gunEl.style.position = 'absolute';
-            gunEl.style.left = `${Math.round(player.x + Math.cos(aimAngle) * 12 - 5)}px`;
-            gunEl.style.top = `${Math.round(player.y + Math.sin(aimAngle) * 12 - 4)}px`;
+            gunEl.style.left = `${Math.round(gx + Math.cos(angle) * 12 - 5)}px`;
+            gunEl.style.top = `${Math.round(gy + Math.sin(angle) * 12 - 4)}px`;
             gunEl.style.width = '10px';
             gunEl.style.height = '7px';
             gunEl.style.backgroundColor = '#06b6d4';
             gunEl.style.border = '1px solid #facc15';
             gunEl.style.pointerEvents = 'none';
             frag.appendChild(gunEl);
+          };
+          if (showLocalGun) {
+            const aimTarget = mouseWorldRef.current;
+            const aimAngle = aimTarget
+              ? Math.atan2(aimTarget.y - player.y, aimTarget.x - player.x)
+              : player.facing === 1
+              ? 0
+              : Math.PI;
+            appendGun(player.x, player.y, aimAngle);
+          }
+          for (const [uid, peer] of remotePlayersRef.current) {
+            if (peer.mode === 'play' && peer.squirtGun) {
+              const vis = remoteVisualsRef.current.get(uid);
+              appendGun(
+                vis ? vis.x : peer.x,
+                vis ? vis.y : peer.y,
+                peer.squirtAngle ?? (peer.facing === 1 ? 0 : Math.PI)
+              );
+            }
           }
           for (const d of waterDropsRef.current) {
             const dropEl = document.createElement('div');
@@ -2260,7 +2449,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             requireAllCoins: requireAllCoinsRef.current,
             allowDoubleJump: allowDoubleJumpRef.current,
             totalCoins: totalCoinsRef.current,
-            timeLimitSec: timeLimitSecRef.current,
+            timeLimitSec: ignoreTimeLimitRef.current ? null : timeLimitSecRef.current,
             levelWidth: levelWidthRef.current,
           }
         );
@@ -2281,7 +2470,6 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
 
         checkPlayerInLevelDoor(player);
-        stepWaterDrops(dt, player);
         squirtRecoilRef.current = Math.max(0, squirtRecoilRef.current - dt * 8);
 
         // Smooth predictive camera tracking
@@ -2335,10 +2523,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
 
+      stepWaterDrops(dt, player);
+
       // Camera shake decay
       cam.shake = Math.max(0, cam.shake - dt * 24);
       const shakeX = cam.shake > 0 ? (Math.random() - 0.5) * cam.shake * 2 : 0;
       const shakeY = cam.shake > 0 ? (Math.random() - 0.5) * cam.shake * 2 : 0;
+
+      const localSquirtAngle = mouseWorldRef.current
+        ? Math.atan2(mouseWorldRef.current.y - player.y, mouseWorldRef.current.x - player.x)
+        : player.facing === 1
+        ? 0
+        : Math.PI;
 
       // Broadcast local player & cursor state to multiplayer peers
       mpSessionRef.current?.sendPlayerState({
@@ -2355,6 +2551,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         cursorTileX: modeRef.current === 'build' ? hoverTileRef.current?.x ?? null : null,
         cursorTileY: modeRef.current === 'build' ? hoverTileRef.current?.y ?? null : null,
         selectedTile: selectedToolRef.current,
+        squirtGun: squirtGunEnabledRef.current,
+        squirtAngle: localSquirtAngle,
       });
 
       // === RENDER 2D WORLD ===
@@ -2523,6 +2721,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             time: elapsedTime,
             lowSpec,
           });
+          if (peer.squirtGun) {
+            drawSquirtGun(
+              ctx,
+              vis.x,
+              vis.y,
+              peer.squirtAngle ?? (peer.facing === 1 ? 0 : Math.PI),
+              0,
+              lowSpec
+            );
+          }
         } else if (peer.cursorTileX !== null && peer.cursorTileY !== null) {
           const rx = peer.cursorTileX * TILE_SIZE;
           const ry = peer.cursorTileY * TILE_SIZE;
@@ -3095,24 +3303,34 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               <>
                 <div className="flex items-center gap-3 px-2 text-xs font-mono-num">
                   {levelMeta.timeLimitSec != null && levelMeta.timeLimitSec > 0 ? (
-                    (() => {
-                      const remaining = Math.max(0, levelMeta.timeLimitSec - hud.runTime);
-                      return (
-                        <span
-                          title={`Reach the goal within ${levelMeta.timeLimitSec} seconds`}
-                          className={`inline-flex items-center gap-1 font-semibold ${
-                            remaining <= 5
-                              ? 'text-rose-400'
-                              : remaining <= 10
-                              ? 'text-amber-300'
-                              : 'text-slate-200'
-                          }`}
-                        >
-                          <Timer className="w-3.5 h-3.5" />
-                          <span>{remaining.toFixed(1)}s left</span>
-                        </span>
-                      );
-                    })()
+                    ignoreTimeLimit ? (
+                      <span
+                        title="Time limit ignored (Admin Menu)"
+                        className="inline-flex items-center gap-1 font-semibold text-amber-300"
+                      >
+                        <TimerOff className="w-3.5 h-3.5" />
+                        <span>∞ · {hud.runTime.toFixed(1)}s</span>
+                      </span>
+                    ) : (
+                      (() => {
+                        const remaining = Math.max(0, levelMeta.timeLimitSec - hud.runTime);
+                        return (
+                          <span
+                            title={`Reach the goal within ${levelMeta.timeLimitSec} seconds`}
+                            className={`inline-flex items-center gap-1 font-semibold ${
+                              remaining <= 5
+                                ? 'text-rose-400'
+                                : remaining <= 10
+                                ? 'text-amber-300'
+                                : 'text-slate-200'
+                            }`}
+                          >
+                            <Timer className="w-3.5 h-3.5" />
+                            <span>{remaining.toFixed(1)}s left</span>
+                          </span>
+                        );
+                      })()
+                    )
                   ) : (
                     <span className="text-slate-200 font-semibold">
                       {hud.runTime.toFixed(1)}s

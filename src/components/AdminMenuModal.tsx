@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Search,
   Shield,
+  TimerOff,
   X,
 } from 'lucide-react';
 
@@ -20,9 +21,11 @@ interface AdminMenuModalProps {
   canEditCurrentLevel: boolean;
   currentLevelId?: string | null;
   squirtGunEnabled: boolean;
+  ignoreTimeLimit: boolean;
   activeDoorTarget: LevelDoorTarget | null;
   noGpu?: boolean;
   onToggleSquirtGun: (enabled: boolean) => void;
+  onToggleIgnoreTimeLimit: (enabled: boolean) => void;
   onEquipLevelDoor: (level: LevelRecord) => void;
   onWarpToLevel: (level: LevelRecord) => void;
   onClose: () => void;
@@ -42,9 +45,11 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
   canEditCurrentLevel,
   currentLevelId,
   squirtGunEnabled,
+  ignoreTimeLimit,
   activeDoorTarget,
   noGpu = false,
   onToggleSquirtGun,
+  onToggleIgnoreTimeLimit,
   onEquipLevelDoor,
   onWarpToLevel,
   onClose,
@@ -138,7 +143,7 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
                   <div className="text-sm font-semibold text-white">Squirt Gun</div>
                   <p className="text-xs text-slate-400 leading-relaxed">
                     Equips a squirt gun in Play Mode. Click anywhere on screen (outside the level
-                    editor) to squirt water drops in that direction.
+                    editor) to squirt water drops that deal knockback to friends.
                   </p>
                 </div>
               </div>
@@ -157,6 +162,45 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
                 <span
                   className={`inline-block h-5 w-5 rounded-full bg-slate-950 shadow transition-transform ${
                     squirtGunEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-slate-950/80 border border-slate-800">
+              <div className="flex items-start gap-3 min-w-0">
+                <div
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
+                    ignoreTimeLimit
+                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  <TimerOff className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white">Ignore Time Limit</div>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Disables the level countdown for you so you never time out while hanging out or
+                    squirting friends.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={ignoreTimeLimit}
+                onClick={() => onToggleIgnoreTimeLimit(!ignoreTimeLimit)}
+                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                  ignoreTimeLimit
+                    ? 'bg-amber-400 border-amber-300'
+                    : 'bg-slate-800 border-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 rounded-full bg-slate-950 shadow transition-transform ${
+                    ignoreTimeLimit ? 'translate-x-6' : 'translate-x-1'
                   }`}
                 />
               </button>

@@ -487,6 +487,8 @@ export interface RemotePlayer {
   cursorTileX: number | null;
   cursorTileY: number | null;
   selectedTile: EditorTool;
+  squirtGun?: boolean;
+  squirtAngle?: number;
   emote?: string | null;
   emoteUntil?: number;
   lastSeen: number;

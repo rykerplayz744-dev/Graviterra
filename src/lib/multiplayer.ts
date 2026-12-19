@@ -19,11 +19,23 @@ import { supabase } from './supabase';
 
 export type TransportMode = 'connecting' | 'websocket' | 'supabase';
 
+export interface SquirtEvent {
+  uid: string;
+  x: number;
+  y: number;
+  angle: number;
+  vx: number;
+  vy: number;
+  gravX: number;
+  gravY: number;
+}
+
 export interface MultiplayerCallbacks {
   onPlayersChange: (players: Map<string, RemotePlayer>) => void;
   onTilePatch: (patch: TilePatch) => void;
   onSyncPlaytest: (byName: string) => void;
   onTransportChange: (mode: TransportMode) => void;
+  onPlayerSquirt?: (event: SquirtEvent) => void;
 }
 
 export interface LocalPlayerSnapshot {
@@ -40,6 +52,8 @@ export interface LocalPlayerSnapshot {
   cursorTileX: number | null;
   cursorTileY: number | null;
   selectedTile: EditorTool;
+  squirtGun?: boolean;
+  squirtAngle?: number;
 }
 
 const VALID_ANIM_STATES = new Set<LocalPlayerSnapshot['animState']>([
@@ -225,6 +239,24 @@ export class MultiplayerSession {
             });
             this.callbacks.onPlayersChange(new Map(this.players));
           }
+          return;
+        }
+
+        if (msg.type === 'player:squirt') {
+          const uid = typeof msg.uid === 'string' ? msg.uid : '';
+          if (!uid || uid === this.profile.uid) return;
+          const gravX = msg.gravX === -1 || msg.gravX === 1 ? msg.gravX : 0;
+          const gravY = gravX === 0 ? (msg.gravY === -1 ? -1 : 1) : 0;
+          this.callbacks.onPlayerSquirt?.({
+            uid,
+            x: clampNum(msg.x, -400, 9000, 160),
+            y: clampNum(msg.y, -400, 2400, 640),
+            angle: clampNum(msg.angle, -Math.PI * 2, Math.PI * 2, 0),
+            vx: clampNum(msg.vx, -1600, 1600, 0),
+            vy: clampNum(msg.vy, -1600, 1600, 0),
+            gravX,
+            gravY,
+          });
         }
       };
 
@@ -349,6 +381,8 @@ export class MultiplayerSession {
         cursorTileX,
         cursorTileY,
         selectedTile: prev?.selectedTile ?? 'g',
+        squirtGun: Boolean(p.squirtGun),
+        squirtAngle: clampNum(p.squirtAngle, -Math.PI * 2, Math.PI * 2, prev?.squirtAngle ?? 0),
         emote: prev?.emote,
         emoteUntil: prev?.emoteUntil,
         lastSeen: Date.now(),
@@ -415,6 +449,25 @@ export class MultiplayerSession {
       }
     });
 
+    channel.on('broadcast', { event: 'player:squirt' }, ({ payload }) => {
+      if (!payload || typeof payload !== 'object') return;
+      const p = payload as Record<string, unknown>;
+      const uid = typeof p.uid === 'string' ? p.uid : '';
+      if (!uid || uid === this.profile.uid) return;
+      const gravX = p.gravX === -1 || p.gravX === 1 ? p.gravX : 0;
+      const gravY = gravX === 0 ? (p.gravY === -1 ? -1 : 1) : 0;
+      this.callbacks.onPlayerSquirt?.({
+        uid,
+        x: clampNum(p.x, -400, 9000, 160),
+        y: clampNum(p.y, -400, 2400, 640),
+        angle: clampNum(p.angle, -Math.PI * 2, Math.PI * 2, 0),
+        vx: clampNum(p.vx, -1600, 1600, 0),
+        vy: clampNum(p.vy, -1600, 1600, 0),
+        gravX,
+        gravY,
+      });
+    });
+
     channel.subscribe((status) => {
       if (status === 'SUBSCRIBED') {
         this.sbSubscribed = true;
@@ -449,6 +502,8 @@ export class MultiplayerSession {
       prev.animState !== next.animState ||
       prev.cursorTileX !== next.cursorTileX ||
       prev.cursorTileY !== next.cursorTileY ||
+      Boolean(prev.squirtGun) !== Boolean(next.squirtGun) ||
+      Math.abs((prev.squirtAngle ?? 0) - (next.squirtAngle ?? 0)) >= 0.14 ||
       Math.abs(prev.x - next.x) >= posEps ||
       Math.abs(prev.y - next.y) >= posEps ||
       Math.abs(prev.vx - next.vx) >= 12 ||
@@ -514,6 +569,8 @@ export class MultiplayerSession {
           animState: snapshot.animState,
           cursorTileX: snapshot.cursorTileX,
           cursorTileY: snapshot.cursorTileY,
+          squirtGun: Boolean(snapshot.squirtGun),
+          squirtAngle: Number((snapshot.squirtAngle ?? 0).toFixed(2)),
         },
       });
     }
@@ -586,6 +643,32 @@ export class MultiplayerSession {
         payload: {
           uid: this.profile.uid,
           emote,
+        },
+      });
+    }
+  }
+
+  public sendSquirt(event: Omit<SquirtEvent, 'uid'>) {
+    const payload = {
+      x: Math.round(event.x),
+      y: Math.round(event.y),
+      angle: Number(event.angle.toFixed(3)),
+      vx: Math.round(event.vx),
+      vy: Math.round(event.vy),
+      gravX: event.gravX,
+      gravY: event.gravY,
+    };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'player:squirt', ...payload }));
+      return;
+    }
+    if (this.transport === 'supabase' && this.sbChannel && this.sbSubscribed) {
+      void this.sbChannel.send({
+        type: 'broadcast',
+        event: 'player:squirt',
+        payload: {
+          uid: this.profile.uid,
+          ...payload,
         },
       });
     }

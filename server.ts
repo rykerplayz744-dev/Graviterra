@@ -38,6 +38,8 @@ interface PeerSession {
   cursorTileX: number | null;
   cursorTileY: number | null;
   selectedTile: string;
+  squirtGun: boolean;
+  squirtAngle: number;
 }
 
 interface LevelRoom {
@@ -89,6 +91,8 @@ function toPublicPeer(p: PeerSession) {
     cursorTileX: p.cursorTileX,
     cursorTileY: p.cursorTileY,
     selectedTile: p.selectedTile,
+    squirtGun: p.squirtGun,
+    squirtAngle: p.squirtAngle,
     lastSeen: Date.now(),
   };
 }
@@ -204,6 +208,8 @@ async function boot() {
           cursorTileX: null,
           cursorTileY: null,
           selectedTile: 'g',
+          squirtGun: false,
+          squirtAngle: 0,
         };
 
         room.sessions.set(uid, joined);
@@ -282,6 +288,8 @@ async function boot() {
         if (typeof data.selectedTile === 'string' && data.selectedTile.length <= 8) {
           session.selectedTile = data.selectedTile;
         }
+        session.squirtGun = Boolean(data.squirtGun);
+        session.squirtAngle = boundNumber(data.squirtAngle, -Math.PI * 2, Math.PI * 2, 0);
 
         sendToRoom(room, { type: 'player:updated', player: toPublicPeer(session) }, session.uid);
         return;
@@ -374,6 +382,32 @@ async function boot() {
         const emote = typeof data.emote === 'string' && validEmotes.includes(data.emote) ? data.emote : null;
         if (!emote) return;
         sendToRoom(room, { type: 'player:emote', uid: session.uid, emote });
+        return;
+      }
+
+      if (kind === 'player:squirt') {
+        const x = boundNumber(data.x, -400, 9000, session.x);
+        const y = boundNumber(data.y, -400, 2400, session.y);
+        const angle = boundNumber(data.angle, -Math.PI * 2, Math.PI * 2, 0);
+        const vx = boundNumber(data.vx, -1600, 1600, 0);
+        const vy = boundNumber(data.vy, -1600, 1600, 0);
+        const gravX = data.gravX === -1 || data.gravX === 1 ? data.gravX : 0;
+        const gravY = gravX === 0 ? (data.gravY === -1 ? -1 : 1) : 0;
+        sendToRoom(
+          room,
+          {
+            type: 'player:squirt',
+            uid: session.uid,
+            x,
+            y,
+            angle,
+            vx,
+            vy,
+            gravX,
+            gravY,
+          },
+          session.uid
+        );
       }
     });
 

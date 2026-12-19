@@ -31,6 +31,7 @@ export default function App() {
   // Admin Menu state (opened with Right Control)
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const [squirtGunEnabled, setSquirtGunEnabled] = useState(false);
+  const [ignoreTimeLimit, setIgnoreTimeLimit] = useState(false);
   const [activeDoorTarget, setActiveDoorTarget] = useState<LevelDoorTarget | null>(null);
   const equipLevelDoorHandlerRef = useRef<((level: LevelRecord) => void) | null>(null);
 
@@ -207,6 +208,7 @@ export default function App() {
           startInPlayMode={startPlayMode}
           perfMode={perfMode}
           squirtGunEnabled={squirtGunEnabled}
+          ignoreTimeLimit={ignoreTimeLimit}
           adminMenuOpen={adminMenuOpen}
           activeDoorTarget={activeDoorTarget}
           onOpenAdminMenu={() => setAdminMenuOpen(true)}
@@ -234,9 +236,11 @@ export default function App() {
           canEditCurrentLevel={canEditCurrentLevel}
           currentLevelId={activeLevel?.id ?? null}
           squirtGunEnabled={squirtGunEnabled}
+          ignoreTimeLimit={ignoreTimeLimit}
           activeDoorTarget={activeDoorTarget}
           noGpu={perfMode === 'nogpu'}
           onToggleSquirtGun={setSquirtGunEnabled}
+          onToggleIgnoreTimeLimit={setIgnoreTimeLimit}
           onEquipLevelDoor={handleEquipLevelDoor}
           onWarpToLevel={handleWarpToLevel}
           onClose={() => setAdminMenuOpen(false)}

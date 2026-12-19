@@ -159,6 +159,11 @@ class SoundSynth {
     this.tone(760, 340, 0.06, 'triangle', 0.055, 0.025);
   }
 
+  public playWaterHit() {
+    this.tone(420, 190, 0.085, 'sine', 0.1, 0);
+    this.tone(760, 1080, 0.055, 'triangle', 0.06, 0.02);
+  }
+
   public playDoorWarp() {
     this.tone(392, 587.33, 0.14, 'sine', 0.11, 0);
     this.tone(587.33, 880, 0.18, 'triangle', 0.1, 0.06);
