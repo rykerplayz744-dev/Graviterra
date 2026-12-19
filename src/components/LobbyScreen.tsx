@@ -5,9 +5,12 @@ import {
   LEVEL_WIDTH,
   LevelRecord,
   LevelTheme,
+  MAX_LEVEL_HEIGHT,
   MAX_LEVEL_WIDTH,
+  MIN_LEVEL_HEIGHT,
   MIN_LEVEL_WIDTH,
   PlayerProfile,
+  VERTICAL_LEVEL_WIDTH,
   formatClearTime,
 } from '../types/game';
 import { LEVEL_TEMPLATES } from '../data/starterLevels';
@@ -29,6 +32,7 @@ import {
   readCachedMyLevels,
   readCachedPublicLevels,
   readLocalOfflineLevels,
+  sanitizeLevelHeight,
   sanitizeLevelWidth,
   sanitizeTimeLimitSec,
   sanitizeTitle,
@@ -85,12 +89,12 @@ const THEME_LABELS: Record<LevelTheme, string> = {
   alpine: 'Alpine Peaks',
 };
 
-const LEVEL_LENGTH_OPTIONS: Array<{ width: number; label: string }> = [
-  { width: 32, label: 'Short (32w)' },
-  { width: 64, label: 'Standard (64w)' },
-  { width: 128, label: 'Long (128w)' },
-  { width: 192, label: 'Huge (192w)' },
-  { width: 256, label: 'Epic (256w)' },
+const LEVEL_LENGTH_OPTIONS: Array<{ size: number; horizontalLabel: string; verticalLabel: string }> = [
+  { size: 32, horizontalLabel: 'Short (32w)', verticalLabel: 'Short (32h)' },
+  { size: 64, horizontalLabel: 'Standard (64w)', verticalLabel: 'Standard (64h)' },
+  { size: 128, horizontalLabel: 'Long (128w)', verticalLabel: 'Tall (128h)' },
+  { size: 192, horizontalLabel: 'Huge (192w)', verticalLabel: 'Tower (192h)' },
+  { size: 256, horizontalLabel: 'Epic (256w)', verticalLabel: 'Skyscraper (256h)' },
 ];
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
@@ -121,6 +125,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const [newTitle, setNewTitle] = useState('Skyline Gravity Run');
   const [newTheme, setNewTheme] = useState<LevelTheme>('meadow');
   const [newWidth, setNewWidth] = useState<number>(LEVEL_WIDTH);
+  const [newIsVertical, setNewIsVertical] = useState<boolean>(false);
   const [newTemplateId, setNewTemplateId] = useState<string>(LEVEL_TEMPLATES[0].id);
   const [newIsPublic, setNewIsPublic] = useState(true);
   const [newAllowCollab, setNewAllowCollab] = useState(true);
@@ -349,7 +354,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
     setCreating(true);
     setError(null);
     const tpl = LEVEL_TEMPLATES.find((t) => t.id === newTemplateId) ?? LEVEL_TEMPLATES[0];
-    const cleanWidth = sanitizeLevelWidth(newWidth);
+    const isVertical = newIsVertical;
+    const cleanWidth = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(newWidth);
+    const cleanHeight = isVertical ? sanitizeLevelHeight(newWidth, true) : LEVEL_HEIGHT;
+    const starterTiles = isVertical ? tpl.createVerticalTiles(cleanHeight) : tpl.createTiles();
     const cleanTimeLimit = newTimeLimitEnabled
       ? sanitizeTimeLimitSec(newTimeLimitSec) ?? 30
       : null;
@@ -360,7 +368,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         title: sanitizeTitle(newTitle),
         theme: newTheme,
         width: cleanWidth,
-        height: LEVEL_HEIGHT,
+        height: cleanHeight,
+        isVertical,
         ownerId: profile.uid,
         ownerName: profile.username,
         isPublic: false,
@@ -368,7 +377,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         requireAllCoins: newRequireAllCoins,
         allowDoubleJump: newAllowDoubleJump,
         timeLimitSec: cleanTimeLimit,
-        tiles: tpl.createTiles(),
+        tiles: starterTiles,
         bgTiles: {},
         playCount: 0,
         bestTimeMs: null,
@@ -392,12 +401,14 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         title: newTitle,
         theme: newTheme,
         width: cleanWidth,
+        height: cleanHeight,
+        isVertical,
         isPublic: newIsPublic,
         allowCollab: newAllowCollab,
         requireAllCoins: newRequireAllCoins,
         allowDoubleJump: newAllowDoubleJump,
         timeLimitSec: cleanTimeLimit,
-        tiles: tpl.createTiles(),
+        tiles: starterTiles,
       });
       onProfileUpdate({
         ...profile,
@@ -784,7 +795,9 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                           <span aria-hidden="true">·</span>
                           <span>{THEME_LABELS[lvl.theme]}</span>
                           <span aria-hidden="true">·</span>
-                          <span>{lvl.width}w</span>
+                          <span className={lvl.isVertical ? 'text-cyan-300' : undefined}>
+                            {lvl.isVertical ? `${lvl.height}h Tall` : `${lvl.width}w`}
+                          </span>
                           <span aria-hidden="true">·</span>
                           <span>{tileCount} blocks</span>
                           <span aria-hidden="true">·</span>
@@ -986,30 +999,69 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-slate-300">
-                    Level Length ({MIN_LEVEL_WIDTH}–{MAX_LEVEL_WIDTH} blocks)
-                  </label>
-                  <span className="text-xs font-mono-num text-emerald-300">
-                    {sanitizeLevelWidth(newWidth)}w
+              <div className="space-y-2.5">
+                <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={newIsVertical}
+                      onChange={(e) => setNewIsVertical(e.target.checked)}
+                      className="accent-cyan-400 w-4 h-4"
+                    />
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        Tall Vertical Level (Height Mode)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Turns level length into level height for towering climbs. Cannot be changed after creating the level.
+                      </div>
+                    </div>
+                  </div>
+                  <span className="shrink-0 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-semibold text-slate-300">
+                    {newIsVertical ? 'Vertical' : 'Horizontal'}
                   </span>
-                </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  {LEVEL_LENGTH_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.width}
-                      type="button"
-                      onClick={() => setNewWidth(opt.width)}
-                      className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-                        sanitizeLevelWidth(newWidth) === opt.width
-                          ? 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                </label>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-slate-300">
+                      {newIsVertical
+                        ? `Level Height (${MIN_LEVEL_HEIGHT}–${MAX_LEVEL_HEIGHT} blocks)`
+                        : `Level Length (${MIN_LEVEL_WIDTH}–${MAX_LEVEL_WIDTH} blocks)`}
+                    </label>
+                    <span
+                      className={`text-xs font-mono-num ${
+                        newIsVertical ? 'text-cyan-300' : 'text-emerald-300'
                       }`}
                     >
-                      {opt.label}
-                    </button>
-                  ))}
+                      {newIsVertical
+                        ? `${sanitizeLevelHeight(newWidth, true)}h`
+                        : `${sanitizeLevelWidth(newWidth)}w`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {LEVEL_LENGTH_OPTIONS.map((opt) => {
+                      const active = newIsVertical
+                        ? sanitizeLevelHeight(newWidth, true) === opt.size
+                        : sanitizeLevelWidth(newWidth) === opt.size;
+                      return (
+                        <button
+                          key={opt.size}
+                          type="button"
+                          onClick={() => setNewWidth(opt.size)}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                            active
+                              ? newIsVertical
+                                ? 'bg-cyan-400/15 border-cyan-400 text-cyan-300'
+                                : 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
+                              : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          {newIsVertical ? opt.verticalLabel : opt.horizontalLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 

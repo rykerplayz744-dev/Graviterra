@@ -109,12 +109,67 @@ export function createStarterSandboxTiles(): Record<string, TileCode> {
   return tiles;
 }
 
+export function createVerticalTowerTiles(height: number): Record<string, TileCode> {
+  const tiles: Record<string, TileCode> = {};
+  const base = Math.max(24, height) - 1;
+
+  // Lush bottom foundation island with Spawn Pad
+  fillRect(tiles, 4, base - 3, 27, base - 1, 'g');
+  fillRect(tiles, 6, base, 25, base, 'g');
+  tiles[tileKey(8, base - 4)] = 'st';
+
+  // First climb: spring pad & timber bridge platforms
+  tiles[tileKey(15, base - 4)] = 'sp';
+  fillRect(tiles, 18, base - 8, 25, base - 8, 'p');
+  tiles[tileKey(20, base - 10)] = 'c';
+  tiles[tileKey(22, base - 10)] = 'c';
+
+  // Left stone ledge + sideways Gravity-Left wall run going upward!
+  fillRect(tiles, 5, base - 12, 13, base - 10, 's');
+  tiles[tileKey(8, base - 13)] = 'ch';
+  fillRect(tiles, 3, base - 20, 4, base - 11, 's');
+  fillRect(tiles, 5, base - 19, 6, base - 14, 'gl');
+  tiles[tileKey(6, base - 17)] = 'c';
+
+  // Gravity-Down restoration onto a mid-tower ice ledge & summit goal island
+  fillRect(tiles, 5, base - 22, 10, base - 20, 'gd');
+  fillRect(tiles, 10, base - 18, 18, base - 17, 'i');
+  tiles[tileKey(14, base - 19)] = 'sp';
+  fillRect(tiles, 18, base - 23, 27, base - 21, 'g');
+  tiles[tileKey(23, base - 24)] = 'go';
+  tiles[tileKey(20, base - 24)] = 'c';
+
+  return tiles;
+}
+
+export function createVerticalSandboxTiles(height: number): Record<string, TileCode> {
+  const tiles: Record<string, TileCode> = {};
+  const base = Math.max(24, height) - 1;
+
+  // Starting bottom grass island
+  fillRect(tiles, 6, base - 4, 25, base - 2, 'g');
+  fillRect(tiles, 8, base - 1, 23, base - 1, 'g');
+  tiles[tileKey(10, base - 5)] = 'st';
+  tiles[tileKey(18, base - 5)] = 'sp';
+
+  // Stepping timber bridge & coin
+  fillRect(tiles, 12, base - 10, 19, base - 10, 'p');
+  tiles[tileKey(15, base - 12)] = 'c';
+
+  // Upper starter goal platform (plenty of open sky above to build higher!)
+  fillRect(tiles, 10, base - 16, 21, base - 14, 'g');
+  tiles[tileKey(16, base - 17)] = 'go';
+
+  return tiles;
+}
+
 export interface LevelTemplate {
   id: string;
   name: string;
   description: string;
   theme: LevelTheme;
   createTiles: () => Record<string, TileCode>;
+  createVerticalTiles: (height: number) => Record<string, TileCode>;
 }
 
 export const LEVEL_TEMPLATES: LevelTemplate[] = [
@@ -124,6 +179,7 @@ export const LEVEL_TEMPLATES: LevelTemplate[] = [
     description: 'Pre-built gravity course with ceiling runs, wall runs, springs, and ice.',
     theme: 'meadow',
     createTiles: createSkyMeadowTiles,
+    createVerticalTiles: createVerticalTowerTiles,
   },
   {
     id: 'clean-sandbox',
@@ -131,5 +187,6 @@ export const LEVEL_TEMPLATES: LevelTemplate[] = [
     description: 'Clean twin grass islands with spawn and goal ready for building together.',
     theme: 'alpine',
     createTiles: createStarterSandboxTiles,
+    createVerticalTiles: createVerticalSandboxTiles,
   },
 ];

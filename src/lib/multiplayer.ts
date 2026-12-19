@@ -2,8 +2,8 @@ import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
   AnyTileCode,
   EditorTool,
-  LEVEL_HEIGHT,
   LevelDoorTarget,
+  MAX_LEVEL_HEIGHT,
   MAX_LEVEL_WIDTH,
   PlayerProfile,
   PlayMode,
@@ -250,7 +250,7 @@ export class MultiplayerSession {
           this.callbacks.onPlayerSquirt?.({
             uid,
             x: clampNum(msg.x, -400, 9000, 160),
-            y: clampNum(msg.y, -400, 2400, 640),
+            y: clampNum(msg.y, -400, 9000, 640),
             angle: clampNum(msg.angle, -Math.PI * 2, Math.PI * 2, 0),
             vx: clampNum(msg.vx, -1600, 1600, 0),
             vy: clampNum(msg.vy, -1600, 1600, 0),
@@ -358,7 +358,7 @@ export class MultiplayerSession {
         typeof p.cursorTileY === 'number' &&
         Number.isFinite(p.cursorTileY) &&
         p.cursorTileY >= 0 &&
-        p.cursorTileY < LEVEL_HEIGHT
+        p.cursorTileY < MAX_LEVEL_HEIGHT
           ? Math.floor(p.cursorTileY)
           : null;
 
@@ -370,7 +370,7 @@ export class MultiplayerSession {
         ),
         mode: p.mode === 'play' ? 'play' : 'build',
         x: clampNum(p.x, -400, 9000, prev?.x ?? 160),
-        y: clampNum(p.y, -400, 2400, prev?.y ?? 640),
+        y: clampNum(p.y, -400, 9000, prev?.y ?? 640),
         vx: clampNum(p.vx, -1600, 1600, 0),
         vy: clampNum(p.vy, -1600, 1600, 0),
         gravX,
@@ -397,7 +397,7 @@ export class MultiplayerSession {
       if (byUid === this.profile.uid) return;
       const x = typeof p.x === 'number' && Number.isInteger(p.x) ? p.x : -1;
       const y = typeof p.y === 'number' && Number.isInteger(p.y) ? p.y : -1;
-      if (x < 0 || x >= MAX_LEVEL_WIDTH || y < 0 || y >= LEVEL_HEIGHT) return;
+      if (x < 0 || x >= MAX_LEVEL_WIDTH || y < 0 || y >= MAX_LEVEL_HEIGHT) return;
 
       const layer: TileLayer =
         p.layer === 'bg' ? 'bg' : p.layer === 'cover' ? 'cover' : 'fg';
@@ -459,7 +459,7 @@ export class MultiplayerSession {
       this.callbacks.onPlayerSquirt?.({
         uid,
         x: clampNum(p.x, -400, 9000, 160),
-        y: clampNum(p.y, -400, 2400, 640),
+        y: clampNum(p.y, -400, 9000, 640),
         angle: clampNum(p.angle, -Math.PI * 2, Math.PI * 2, 0),
         vx: clampNum(p.vx, -1600, 1600, 0),
         vy: clampNum(p.vy, -1600, 1600, 0),

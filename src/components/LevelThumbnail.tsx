@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import {
   BgTileCode,
   FgTileCode,
-  LEVEL_HEIGHT,
+  MAX_LEVEL_HEIGHT,
   MAX_LEVEL_WIDTH,
   LevelTheme,
   TILE_SIZE,
@@ -45,7 +45,7 @@ export const LevelThumbnail: React.FC<LevelThumbnailProps> = ({
 
     let minX = MAX_LEVEL_WIDTH;
     let maxX = 0;
-    let minY = LEVEL_HEIGHT;
+    let minY = MAX_LEVEL_HEIGHT;
     let maxY = 0;
     const entries = Object.entries(tiles);
     const bgEntries = Object.entries(bgTiles);

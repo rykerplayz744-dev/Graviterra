@@ -197,7 +197,7 @@ async function boot() {
           avatarColor,
           mode,
           x: boundNumber(data.x, -400, 9000, 160),
-          y: boundNumber(data.y, -400, 2400, 640),
+          y: boundNumber(data.y, -400, 9000, 640),
           vx: 0,
           vy: 0,
           gravX: 0,
@@ -256,7 +256,7 @@ async function boot() {
       if (kind === 'player:state') {
         session.mode = data.mode === 'play' ? 'play' : 'build';
         session.x = boundNumber(data.x, -400, 9000, session.x);
-        session.y = boundNumber(data.y, -400, 2400, session.y);
+        session.y = boundNumber(data.y, -400, 9000, session.y);
         session.vx = boundNumber(data.vx, -1600, 1600, 0);
         session.vy = boundNumber(data.vy, -1600, 1600, 0);
         session.gravX = data.gravX === -1 || data.gravX === 1 ? data.gravX : 0;
@@ -282,7 +282,7 @@ async function boot() {
           typeof data.cursorTileY === 'number' &&
           Number.isInteger(data.cursorTileY) &&
           data.cursorTileY >= 0 &&
-          data.cursorTileY < 32
+          data.cursorTileY < 256
             ? data.cursorTileY
             : null;
         if (typeof data.selectedTile === 'string' && data.selectedTile.length <= 8) {
@@ -309,7 +309,7 @@ async function boot() {
           x < 0 ||
           x >= 256 ||
           y < 0 ||
-          y >= 32
+          y >= 256
         ) {
           return;
         }
@@ -387,7 +387,7 @@ async function boot() {
 
       if (kind === 'player:squirt') {
         const x = boundNumber(data.x, -400, 9000, session.x);
-        const y = boundNumber(data.y, -400, 2400, session.y);
+        const y = boundNumber(data.y, -400, 9000, session.y);
         const angle = boundNumber(data.angle, -Math.PI * 2, Math.PI * 2, 0);
         const vx = boundNumber(data.vx, -1600, 1600, 0);
         const vy = boundNumber(data.vy, -1600, 1600, 0);

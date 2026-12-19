@@ -1653,9 +1653,12 @@ export function drawParallaxBackdrop(
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, width, height);
 
+  // Keep vertical parallax subtle and bounded so tall 256-block towers never pull mountains off-screen
+  const parallaxCamY = Math.max(-200, Math.min(720, camY));
+
   // Sun / Moon disc with soft atmospheric halo
   const sunX = width * 0.76 - camX * 0.03;
-  const sunY = height * 0.22 - camY * 0.02;
+  const sunY = height * 0.22 - parallaxCamY * 0.02;
   const halo = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, 120);
   halo.addColorStop(0, pal.sunColor);
   halo.addColorStop(1, 'rgba(255, 255, 255, 0)');
@@ -1687,7 +1690,7 @@ export function drawParallaxBackdrop(
   for (let i = 0; i < 7; i++) {
     const rawX = i * 290 + time * (8 + (i % 3) * 3) - camX * 0.12;
     const cx = ((rawX % (width + 320)) + (width + 320)) % (width + 320) - 160;
-    const cy = 62 + (i % 4) * 52 - camY * 0.05;
+    const cy = 62 + (i % 4) * 52 - parallaxCamY * 0.05;
     ctx.beginPath();
     ctx.ellipse(cx, cy, 56, 18, 0, 0, Math.PI * 2);
     ctx.ellipse(cx - 28, cy + 5, 34, 14, 0, 0, Math.PI * 2);
@@ -1705,7 +1708,7 @@ export function drawParallaxBackdrop(
   for (let sx = farOffset - farStep; sx <= width + farStep * 2; sx += farStep) {
     const idx = Math.floor((sx - farOffset + camX * 0.18) / farStep);
     const peakH = 140 + Math.abs(Math.sin(idx * 1.7)) * 120;
-    ctx.lineTo(sx, height - peakH - camY * 0.06);
+    ctx.lineTo(sx, height - peakH - parallaxCamY * 0.06);
   }
   ctx.lineTo(width, height);
   ctx.closePath();
@@ -1721,7 +1724,7 @@ export function drawParallaxBackdrop(
   for (let sx = nearOffset - nearStep; sx <= width + nearStep * 2; sx += nearStep) {
     const idx = Math.floor((sx - nearOffset + camX * 0.32) / nearStep);
     const hillH = 75 + Math.abs(Math.cos(idx * 2.1)) * 65;
-    ctx.lineTo(sx, height - hillH - camY * 0.1);
+    ctx.lineTo(sx, height - hillH - parallaxCamY * 0.1);
   }
   ctx.lineTo(width, height);
   ctx.closePath();

@@ -262,6 +262,7 @@ export function stepPlayerPhysics(
     totalCoins?: number;
     timeLimitSec?: number | null;
     levelWidth?: number;
+    levelHeight?: number;
   }
 ): SimulationEvents {
   const combined: SimulationEvents = {
@@ -324,6 +325,7 @@ function stepPlayerPhysicsFixed(
     totalCoins?: number;
     timeLimitSec?: number | null;
     levelWidth?: number;
+    levelHeight?: number;
   }
 ): SimulationEvents {
   const events: SimulationEvents = {
@@ -575,7 +577,7 @@ function stepPlayerPhysicsFixed(
 
   // Out-of-bounds void check (all 4 directions since gravity can pull anywhere!)
   const maxW = (options?.levelWidth ?? LEVEL_WIDTH) * TILE_SIZE;
-  const maxH = LEVEL_HEIGHT * TILE_SIZE;
+  const maxH = (options?.levelHeight ?? LEVEL_HEIGHT) * TILE_SIZE;
   if (
     player.x < -TILE_SIZE * 2 ||
     player.x > maxW + TILE_SIZE * 2 ||

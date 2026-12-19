@@ -10,8 +10,10 @@ import {
   LevelDoorTarget,
   LevelRecord,
   LevelTheme,
+  MAX_LEVEL_HEIGHT,
   MAX_LEVEL_WIDTH,
   MAX_TILES_PER_LEVEL,
+  MIN_LEVEL_HEIGHT,
   MIN_LEVEL_WIDTH,
   PlayerProfile,
   PlayMode,
@@ -22,6 +24,7 @@ import {
   TileCode,
   TileLayer,
   TilePatch,
+  VERTICAL_LEVEL_WIDTH,
   blocksBackgroundTile,
   formatClearTime,
   isBgTileCode,
@@ -59,6 +62,7 @@ import {
   sanitizeBgTilesMap,
   sanitizeDoorTargetsMap,
   sanitizeFgTilesMap,
+  sanitizeLevelHeight,
   sanitizeLevelWidth,
   sanitizeTilesMap,
   sanitizeTimeLimitSec,
@@ -66,8 +70,10 @@ import {
   saveLocalLevelDraft,
   saveLocalOfflineLevel,
   setLevelAllowCollab,
+  shiftTileMapVertically,
   submitFastestClear,
   subscribeToLevelDocument,
+  updateLevelHeight,
   updateLevelSettings,
   updateLevelWidth,
 } from '../lib/levelService';
@@ -132,7 +138,8 @@ function getBrushFootprint(
   cx: number,
   cy: number,
   size: number,
-  levelWidth: number
+  levelWidth: number,
+  levelHeight: number
 ): {
   minX: number;
   maxX: number;
@@ -147,7 +154,7 @@ function getBrushFootprint(
   const minX = Math.max(0, rawMinX);
   const maxX = Math.min(levelWidth - 1, rawMinX + clampedSize - 1);
   const minY = Math.max(0, rawMinY);
-  const maxY = Math.min(LEVEL_HEIGHT - 1, rawMinY + clampedSize - 1);
+  const maxY = Math.min(levelHeight - 1, rawMinY + clampedSize - 1);
   const cells: Array<{ x: number; y: number }> = [];
   for (let y = minY; y <= maxY; y++) {
     for (let x = minX; x <= maxX; x++) {
@@ -382,10 +389,14 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
+  const isVertical = Boolean(levelMeta.isVertical);
   // Settings form state
   const [editTitle, setEditTitle] = useState(initialLevel.title);
   const [editTheme, setEditTheme] = useState<LevelTheme>(initialLevel.theme);
   const [editWidth, setEditWidth] = useState<number>(sanitizeLevelWidth(initialLevel.width));
+  const [editHeight, setEditHeight] = useState<number>(
+    sanitizeLevelHeight(initialLevel.height, Boolean(initialLevel.isVertical))
+  );
   const [editPublic, setEditPublic] = useState(initialLevel.isPublic);
   const [editCollab, setEditCollab] = useState(initialLevel.allowCollab);
   const [editRequireAllCoins, setEditRequireAllCoins] = useState(
@@ -457,7 +468,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const requireAllCoinsRef = useRef<boolean>(Boolean(initialLevel.requireAllCoins));
   const allowDoubleJumpRef = useRef<boolean>(Boolean(initialLevel.allowDoubleJump));
   const timeLimitSecRef = useRef<number | null>(initialLevel.timeLimitSec ?? null);
-  const levelWidthRef = useRef<number>(sanitizeLevelWidth(initialLevel.width));
+  const levelWidthRef = useRef<number>(
+    initialLevel.isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(initialLevel.width)
+  );
+  const levelHeightRef = useRef<number>(
+    sanitizeLevelHeight(initialLevel.height, Boolean(initialLevel.isVertical))
+  );
+  const isVerticalRef = useRef<boolean>(Boolean(initialLevel.isVertical));
   const themeRef = useRef<LevelTheme>(initialLevel.theme);
   const modeRef = useRef<PlayMode>(mode);
   const selectedToolRef = useRef<EditorTool>(selectedTool);
@@ -560,8 +577,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     timeLimitSecRef.current = levelMeta.timeLimitSec ?? null;
   }, [levelMeta.timeLimitSec]);
   useEffect(() => {
-    levelWidthRef.current = sanitizeLevelWidth(levelMeta.width);
-  }, [levelMeta.width]);
+    const vert = Boolean(levelMeta.isVertical);
+    isVerticalRef.current = vert;
+    levelWidthRef.current = vert ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(levelMeta.width);
+    levelHeightRef.current = sanitizeLevelHeight(levelMeta.height, vert);
+  }, [levelMeta.width, levelMeta.height, levelMeta.isVertical]);
   useEffect(() => {
     activeDoorTargetRef.current = activeDoorTarget;
   }, [activeDoorTarget]);
@@ -648,13 +668,17 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         bgTilesSnapshot,
         levelWidthRef.current,
         fgTilesSnapshot,
-        doorTargetsSnapshot
+        doorTargetsSnapshot,
+        levelHeightRef.current,
+        isVerticalRef.current
       );
       if (isLocalOnlyLevelId(initialLevel.id)) {
         setLevelMeta((prev) => {
           const updated: LevelRecord = {
             ...prev,
             width: levelWidthRef.current,
+            height: levelHeightRef.current,
+            isVertical: isVerticalRef.current,
             tiles: tilesSnapshot,
             bgTiles: bgTilesSnapshot,
             fgTiles: fgTilesSnapshot,
@@ -682,7 +706,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         bgTilesSnapshot,
         levelWidthRef.current,
         fgTilesSnapshot,
-        doorTargetsSnapshot
+        doorTargetsSnapshot,
+        levelHeightRef.current,
+        isVerticalRef.current
       );
       clearLocalLevelDraft(initialLevel.id);
       lastSavedVersionRef.current = versionAtStart;
@@ -777,7 +803,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       doorTargetOverride?: LevelDoorTarget | null,
       brushOpts?: { silent?: boolean; suppressBlockedNotice?: boolean; particleCount?: number }
     ): { status: 'changed' | 'blocked' | 'noop'; blockedReason?: string } => {
-      if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= LEVEL_HEIGHT) {
+      if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= levelHeightRef.current) {
         return { status: 'noop' };
       }
       const key = tileKey(tx, ty);
@@ -1135,7 +1161,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         return;
       }
 
-      const footprint = getBrushFootprint(cx, cy, effectiveSize, levelWidthRef.current);
+      const footprint = getBrushFootprint(
+        cx,
+        cy,
+        effectiveSize,
+        levelWidthRef.current,
+        levelHeightRef.current
+      );
       const particleCount = effectiveSize >= 5 ? 1 : effectiveSize >= 3 ? 2 : 4;
       let changedCount = 0;
       let blockedCount = 0;
@@ -1393,15 +1425,66 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
   }, [levelMeta.id, showNotice]);
 
+  const shiftVerticalStateForHeightResize = useCallback((deltaY: number, nextHeight: number) => {
+    if (deltaY === 0) return;
+    const width = VERTICAL_LEVEL_WIDTH;
+    tilesRef.current = shiftTileMapVertically(tilesRef.current, deltaY, width, nextHeight);
+    bgTilesRef.current = shiftTileMapVertically(bgTilesRef.current, deltaY, width, nextHeight);
+    fgTilesRef.current = shiftTileMapVertically(fgTilesRef.current, deltaY, width, nextHeight);
+    doorTargetsRef.current = shiftTileMapVertically(
+      doorTargetsRef.current,
+      deltaY,
+      width,
+      nextHeight
+    );
+    cameraRef.current.y += deltaY * TILE_SIZE;
+    playerRef.current.y += deltaY * TILE_SIZE;
+    playerRef.current.respawnY += deltaY * TILE_SIZE;
+    for (const node of playerRef.current.scarfTrail) {
+      node.y += deltaY * TILE_SIZE;
+    }
+    undoStackRef.current = undoStackRef.current
+      .map((batch) =>
+        batch
+          .map((entry) => ({ ...entry, y: entry.y + deltaY }))
+          .filter((entry) => entry.y >= 0 && entry.y < nextHeight)
+      )
+      .filter((batch) => batch.length > 0);
+  }, []);
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOwner) return;
     const nextTimeLimit = editTimeLimitEnabled
       ? sanitizeTimeLimitSec(editTimeLimitSec) ?? 30
       : null;
-    const nextWidth = sanitizeLevelWidth(editWidth);
-    const shrinking = nextWidth < sanitizeLevelWidth(levelMeta.width);
-    const includeCurrentTiles = shrinking || localDirtyRef.current;
+    const vert = Boolean(levelMeta.isVertical);
+    const currentWidth = vert ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(levelMeta.width);
+    const currentHeight = sanitizeLevelHeight(levelMeta.height, vert);
+    const nextWidth = vert ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(editWidth);
+    const nextHeight = vert ? sanitizeLevelHeight(editHeight, true) : LEVEL_HEIGHT;
+    const heightDeltaY = vert ? nextHeight - currentHeight : 0;
+    const widthShrinking = !vert && nextWidth < currentWidth;
+    const heightChanged = vert && heightDeltaY !== 0;
+    const includeCurrentTiles = widthShrinking || heightChanged || localDirtyRef.current;
+
+    // Prepare candidate tile maps before sending so bottom-anchored vertical resize persists cleanly
+    let nextTiles = tilesRef.current;
+    let nextBgTiles = bgTilesRef.current;
+    let nextFgTiles = fgTilesRef.current;
+    let nextDoorTargets = doorTargetsRef.current;
+    if (heightChanged) {
+      nextTiles = shiftTileMapVertically(tilesRef.current, heightDeltaY, nextWidth, nextHeight);
+      nextBgTiles = shiftTileMapVertically(bgTilesRef.current, heightDeltaY, nextWidth, nextHeight);
+      nextFgTiles = shiftTileMapVertically(fgTilesRef.current, heightDeltaY, nextWidth, nextHeight);
+      nextDoorTargets = shiftTileMapVertically(
+        doorTargetsRef.current,
+        heightDeltaY,
+        nextWidth,
+        nextHeight
+      );
+    }
+
     setSavingSettings(true);
     try {
       if (!isLocalOnlyLevelId(levelMeta.id) && !quotaHaltedRef.current) {
@@ -1409,6 +1492,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           title: editTitle,
           theme: editTheme,
           width: nextWidth,
+          height: nextHeight,
+          isVertical: vert,
           isPublic: editPublic,
           allowCollab: editCollab,
           requireAllCoins: editRequireAllCoins,
@@ -1416,23 +1501,39 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           timeLimitSec: nextTimeLimit,
           ...(includeCurrentTiles
             ? {
-                tiles: tilesRef.current,
-                bgTiles: bgTilesRef.current,
-                fgTiles: fgTilesRef.current,
-                doorTargets: doorTargetsRef.current,
+                tiles: nextTiles,
+                bgTiles: nextBgTiles,
+                fgTiles: nextFgTiles,
+                doorTargets: nextDoorTargets,
               }
             : {}),
         });
       }
       levelWidthRef.current = nextWidth;
-      if (shrinking) {
-        tilesRef.current = sanitizeTilesMap(tilesRef.current, nextWidth);
-        bgTilesRef.current = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, tilesRef.current);
-        fgTilesRef.current = sanitizeFgTilesMap(fgTilesRef.current, nextWidth, tilesRef.current);
+      levelHeightRef.current = nextHeight;
+      if (heightChanged) {
+        shiftVerticalStateForHeightResize(heightDeltaY, nextHeight);
+        tileVersionRef.current += 1;
+        recountCoins();
+      } else if (widthShrinking) {
+        tilesRef.current = sanitizeTilesMap(tilesRef.current, nextWidth, nextHeight);
+        bgTilesRef.current = sanitizeBgTilesMap(
+          bgTilesRef.current,
+          nextWidth,
+          tilesRef.current,
+          nextHeight
+        );
+        fgTilesRef.current = sanitizeFgTilesMap(
+          fgTilesRef.current,
+          nextWidth,
+          tilesRef.current,
+          nextHeight
+        );
         doorTargetsRef.current = sanitizeDoorTargetsMap(
           doorTargetsRef.current,
           nextWidth,
-          tilesRef.current
+          tilesRef.current,
+          nextHeight
         );
         tileVersionRef.current += 1;
         recountCoins();
@@ -1449,6 +1550,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           title: editTitle.trim() || prev.title,
           theme: editTheme,
           width: nextWidth,
+          height: nextHeight,
+          isVertical: vert,
           isPublic: editPublic,
           allowCollab: editCollab,
           requireAllCoins: editRequireAllCoins,
@@ -1480,8 +1583,125 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
   };
 
-  const handleQuickResizeWidth = async (delta: number) => {
+  const handleQuickResizeDimension = async (delta: number) => {
     if (!isOwner || resizingWidth) return;
+    const vert = Boolean(levelMeta.isVertical);
+
+    if (vert) {
+      const currentHeight = sanitizeLevelHeight(levelMeta.height, true);
+      const nextHeight = sanitizeLevelHeight(currentHeight + delta, true);
+      if (nextHeight === currentHeight) return;
+      const deltaY = nextHeight - currentHeight;
+      setResizingWidth(true);
+      try {
+        const shiftedTiles = shiftTileMapVertically(
+          tilesRef.current,
+          deltaY,
+          VERTICAL_LEVEL_WIDTH,
+          nextHeight
+        );
+        const shiftedBg = shiftTileMapVertically(
+          bgTilesRef.current,
+          deltaY,
+          VERTICAL_LEVEL_WIDTH,
+          nextHeight
+        );
+        const shiftedFg = shiftTileMapVertically(
+          fgTilesRef.current,
+          deltaY,
+          VERTICAL_LEVEL_WIDTH,
+          nextHeight
+        );
+        const shiftedDoors = shiftTileMapVertically(
+          doorTargetsRef.current,
+          deltaY,
+          VERTICAL_LEVEL_WIDTH,
+          nextHeight
+        );
+
+        let cleanedTiles: Record<string, TileCode>;
+        let cleanedBgTiles: Record<string, BgTileCode>;
+        let cleanedFgTiles: Record<string, FgTileCode>;
+        let cleanedDoorTargets: Record<string, LevelDoorTarget>;
+        if (isLocalOnlyLevelId(levelMeta.id)) {
+          cleanedTiles = sanitizeTilesMap(shiftedTiles, VERTICAL_LEVEL_WIDTH, nextHeight);
+          cleanedBgTiles = sanitizeBgTilesMap(
+            shiftedBg,
+            VERTICAL_LEVEL_WIDTH,
+            cleanedTiles,
+            nextHeight
+          );
+          cleanedFgTiles = sanitizeFgTilesMap(
+            shiftedFg,
+            VERTICAL_LEVEL_WIDTH,
+            cleanedTiles,
+            nextHeight
+          );
+          cleanedDoorTargets = sanitizeDoorTargetsMap(
+            shiftedDoors,
+            VERTICAL_LEVEL_WIDTH,
+            cleanedTiles,
+            nextHeight
+          );
+        } else {
+          const res = await updateLevelHeight(
+            levelMeta.id,
+            nextHeight,
+            shiftedTiles,
+            shiftedBg,
+            shiftedFg,
+            shiftedDoors
+          );
+          cleanedTiles = res.tiles;
+          cleanedBgTiles = res.bgTiles;
+          cleanedFgTiles = res.fgTiles;
+          cleanedDoorTargets = res.doorTargets;
+        }
+
+        shiftVerticalStateForHeightResize(deltaY, nextHeight);
+        tilesRef.current = cleanedTiles;
+        bgTilesRef.current = cleanedBgTiles;
+        fgTilesRef.current = cleanedFgTiles;
+        doorTargetsRef.current = cleanedDoorTargets;
+        tileVersionRef.current += 1;
+        lastSavedVersionRef.current = tileVersionRef.current;
+        levelHeightRef.current = nextHeight;
+        localDirtyRef.current = false;
+        setSaveStatus('saved');
+        recountCoins();
+        setLevelMeta((prev) => {
+          const nextMeta: LevelRecord = {
+            ...prev,
+            width: VERTICAL_LEVEL_WIDTH,
+            height: nextHeight,
+            isVertical: true,
+            tiles: cleanedTiles,
+            bgTiles: cleanedBgTiles,
+            fgTiles: cleanedFgTiles,
+            doorTargets: cleanedDoorTargets,
+            bestTimeMs: null,
+            bestTimePlayerId: null,
+            bestTimePlayerName: null,
+          };
+          if (isLocalOnlyLevelId(levelMeta.id)) {
+            saveLocalOfflineLevel(profile.uid, nextMeta);
+          }
+          return nextMeta;
+        });
+        setEditHeight(nextHeight);
+        showNotice(
+          nextHeight > currentHeight
+            ? `Extended level height to ${nextHeight} blocks.`
+            : `Shortened level height to ${nextHeight} blocks.`
+        );
+      } catch (err) {
+        showNotice(formatSupabaseError(err, 'Could not resize level height.'));
+      } finally {
+        setResizingWidth(false);
+      }
+      return;
+    }
+
     const currentWidth = sanitizeLevelWidth(levelMeta.width);
     const nextWidth = sanitizeLevelWidth(currentWidth + delta);
     if (nextWidth === currentWidth) return;
@@ -1492,13 +1712,24 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       let cleanedFgTiles: Record<string, FgTileCode>;
       let cleanedDoorTargets: Record<string, LevelDoorTarget>;
       if (isLocalOnlyLevelId(levelMeta.id)) {
-        cleanedTiles = sanitizeTilesMap(tilesRef.current, nextWidth);
-        cleanedBgTiles = sanitizeBgTilesMap(bgTilesRef.current, nextWidth, cleanedTiles);
-        cleanedFgTiles = sanitizeFgTilesMap(fgTilesRef.current, nextWidth, cleanedTiles);
+        cleanedTiles = sanitizeTilesMap(tilesRef.current, nextWidth, LEVEL_HEIGHT);
+        cleanedBgTiles = sanitizeBgTilesMap(
+          bgTilesRef.current,
+          nextWidth,
+          cleanedTiles,
+          LEVEL_HEIGHT
+        );
+        cleanedFgTiles = sanitizeFgTilesMap(
+          fgTilesRef.current,
+          nextWidth,
+          cleanedTiles,
+          LEVEL_HEIGHT
+        );
         cleanedDoorTargets = sanitizeDoorTargetsMap(
           doorTargetsRef.current,
           nextWidth,
-          cleanedTiles
+          cleanedTiles,
+          LEVEL_HEIGHT
         );
       } else {
         const res = await updateLevelWidth(
@@ -1651,7 +1882,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             bgTilesRef.current,
             levelWidthRef.current,
             fgTilesRef.current,
-            doorTargetsRef.current
+            doorTargetsRef.current,
+            levelHeightRef.current,
+            isVerticalRef.current
           );
         } else {
           void saveLevelTiles(
@@ -1660,7 +1893,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             bgTilesRef.current,
             levelWidthRef.current,
             fgTilesRef.current,
-            doorTargetsRef.current
+            doorTargetsRef.current,
+            levelHeightRef.current,
+            isVerticalRef.current
           ).catch(() => {
             saveLocalLevelDraft(
               initialLevel.id,
@@ -1668,7 +1903,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               bgTilesRef.current,
               levelWidthRef.current,
               fgTilesRef.current,
-              doorTargetsRef.current
+              doorTargetsRef.current,
+              levelHeightRef.current,
+              isVerticalRef.current
             );
           });
         }
@@ -1906,7 +2143,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       const drops = waterDropsRef.current;
       if (drops.length === 0) return;
       const worldW = levelWidthRef.current * TILE_SIZE;
-      const worldH = LEVEL_HEIGHT * TILE_SIZE;
+      const worldH = levelHeightRef.current * TILE_SIZE;
       const now = performance.now();
       const canHitLocal =
         modeRef.current === 'play' && !player.finished && !player.failed;
@@ -2105,6 +2342,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       let lastSkyColor = '';
       let lastBuildBorder = '';
       let lastWorldW = 0;
+      let lastWorldH = 0;
 
       const tickNoGpu = (now: number) => {
         const rawDt = (now - lastTime) / 1000;
@@ -2119,7 +2357,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const w = logicalW;
         const h = logicalH;
         const worldW = levelWidthRef.current * TILE_SIZE;
-        const worldH = LEVEL_HEIGHT * TILE_SIZE;
+        const worldH = levelHeightRef.current * TILE_SIZE;
         const cam = cameraRef.current;
         const player = playerRef.current;
         const held = keysHeldRef.current;
@@ -2155,6 +2393,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               totalCoins: totalCoinsRef.current,
               timeLimitSec: ignoreTimeLimitRef.current ? null : timeLimitSecRef.current,
               levelWidth: levelWidthRef.current,
+              levelHeight: levelHeightRef.current,
             }
           );
           particlesRef.current.length = 0;
@@ -2242,6 +2481,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         if (worldW !== lastWorldW) {
           worldEl.style.width = `${worldW}px`;
           lastWorldW = worldW;
+        }
+        if (worldH !== lastWorldH) {
+          worldEl.style.height = `${worldH}px`;
+          lastWorldH = worldH;
         }
         worldEl.style.left = `${-Math.round(cam.x)}px`;
         worldEl.style.top = `${-Math.round(cam.y)}px`;
@@ -2461,7 +2704,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             hoverTileRef.current.x,
             hoverTileRef.current.y,
             effectiveSize,
-            levelWidthRef.current
+            levelWidthRef.current,
+            levelHeightRef.current
           );
           const boxW = (footprint.maxX - footprint.minX + 1) * TILE_SIZE;
           const boxH = (footprint.maxY - footprint.minY + 1) * TILE_SIZE;
@@ -2591,7 +2835,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       const viewW = w / CAMERA_ZOOM;
       const viewH = h / CAMERA_ZOOM;
       const worldW = levelWidthRef.current * TILE_SIZE;
-      const worldH = LEVEL_HEIGHT * TILE_SIZE;
+      const worldH = levelHeightRef.current * TILE_SIZE;
       const cam = cameraRef.current;
       const player = playerRef.current;
       const held = keysHeldRef.current;
@@ -2639,6 +2883,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             totalCoins: totalCoinsRef.current,
             timeLimitSec: ignoreTimeLimitRef.current ? null : timeLimitSecRef.current,
             levelWidth: levelWidthRef.current,
+            levelHeight: levelHeightRef.current,
           }
         );
         if (!lowSpec && simEvents.shakeIntensity > cam.shake) {
@@ -2757,7 +3002,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       const minVisX = Math.max(0, Math.floor(cam.x / TILE_SIZE) - 1);
       const maxVisX = Math.min(levelWidthRef.current - 1, Math.ceil((cam.x + viewW) / TILE_SIZE) + 1);
       const minVisY = Math.max(0, Math.floor(cam.y / TILE_SIZE) - 1);
-      const maxVisY = Math.min(LEVEL_HEIGHT - 1, Math.ceil((cam.y + viewH) / TILE_SIZE) + 1);
+      const maxVisY = Math.min(levelHeightRef.current - 1, Math.ceil((cam.y + viewH) / TILE_SIZE) + 1);
 
       // Pass 1: Draw visible Terraria-style Background Wall blocks (under-bleed behind solid & foreground blocks)
       const bgRenderOpts = {
@@ -2796,7 +3041,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const startCol = Math.max(0, Math.floor(cam.x / TILE_SIZE));
         const endCol = Math.min(levelWidthRef.current, Math.ceil((cam.x + viewW) / TILE_SIZE));
         const startRow = Math.max(0, Math.floor(cam.y / TILE_SIZE));
-        const endRow = Math.min(LEVEL_HEIGHT, Math.ceil((cam.y + viewH) / TILE_SIZE));
+        const endRow = Math.min(levelHeightRef.current, Math.ceil((cam.y + viewH) / TILE_SIZE));
 
         ctx.beginPath();
         for (let c = startCol; c <= endCol; c++) {
@@ -3058,7 +3303,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const hy = hoverTileRef.current.y;
         const tool = selectedToolRef.current;
         const effectiveSize = getEffectiveBrushSize(tool, brushSizeRef.current);
-        const footprint = getBrushFootprint(hx, hy, effectiveSize, levelWidthRef.current);
+        const footprint = getBrushFootprint(
+          hx,
+          hy,
+          effectiveSize,
+          levelWidthRef.current,
+          levelHeightRef.current
+        );
 
         let blockedCount = 0;
         ctx.save();
@@ -3205,7 +3456,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     if (!pt) return null;
     const tx = Math.floor(pt.x / TILE_SIZE);
     const ty = Math.floor(pt.y / TILE_SIZE);
-    if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= LEVEL_HEIGHT) return null;
+    if (tx < 0 || tx >= levelWidthRef.current || ty < 0 || ty >= levelHeightRef.current) return null;
     return { x: tx, y: ty };
   };
 
@@ -3356,8 +3607,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               position: 'absolute',
               left: '0px',
               top: '0px',
-              width: `${sanitizeLevelWidth(levelMeta.width) * TILE_SIZE}px`,
-              height: `${LEVEL_HEIGHT * TILE_SIZE}px`,
+              width: `${(isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(levelMeta.width)) * TILE_SIZE}px`,
+              height: `${sanitizeLevelHeight(levelMeta.height, isVertical) * TILE_SIZE}px`,
               pointerEvents: 'none',
             }}
           >
@@ -3679,6 +3930,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   setEditTitle(levelMeta.title);
                   setEditTheme(levelMeta.theme);
                   setEditWidth(sanitizeLevelWidth(levelMeta.width));
+                  setEditHeight(sanitizeLevelHeight(levelMeta.height, Boolean(levelMeta.isVertical)));
                   setEditPublic(levelMeta.isPublic);
                   setEditCollab(levelMeta.allowCollab);
                   setEditRequireAllCoins(Boolean(levelMeta.requireAllCoins));
@@ -3797,25 +4049,53 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   {isOwner && (
                     <div
                       className="flex items-center rounded-lg bg-slate-900 border border-slate-800 overflow-hidden"
-                      title="Shorten or extend level length (width in blocks)"
+                      title={
+                        isVertical
+                          ? 'Shorten or extend level height (tall vertical level)'
+                          : 'Shorten or extend level length (width in blocks)'
+                      }
                     >
                       <button
                         type="button"
-                        disabled={resizingWidth || levelMeta.width <= MIN_LEVEL_WIDTH}
-                        onClick={() => void handleQuickResizeWidth(-16)}
-                        title="Shorten level by 16 blocks"
+                        disabled={
+                          resizingWidth ||
+                          (isVertical
+                            ? sanitizeLevelHeight(levelMeta.height, true) <= MIN_LEVEL_HEIGHT
+                            : levelMeta.width <= MIN_LEVEL_WIDTH)
+                        }
+                        onClick={() => void handleQuickResizeDimension(-16)}
+                        title={
+                          isVertical
+                            ? 'Shorten level height by 16 blocks'
+                            : 'Shorten level by 16 blocks'
+                        }
                         className="px-1.5 py-1 text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 transition-colors cursor-pointer"
                       >
                         <Minus className="w-3.5 h-3.5" />
                       </button>
-                      <span className="px-2 py-1 text-[11px] font-mono-num font-semibold text-emerald-300 border-x border-slate-800 whitespace-nowrap">
-                        {levelMeta.width}w
+                      <span
+                        className={`px-2 py-1 text-[11px] font-mono-num font-semibold border-x border-slate-800 whitespace-nowrap ${
+                          isVertical ? 'text-cyan-300' : 'text-emerald-300'
+                        }`}
+                      >
+                        {isVertical
+                          ? `${sanitizeLevelHeight(levelMeta.height, true)}h`
+                          : `${levelMeta.width}w`}
                       </span>
                       <button
                         type="button"
-                        disabled={resizingWidth || levelMeta.width >= MAX_LEVEL_WIDTH}
-                        onClick={() => void handleQuickResizeWidth(16)}
-                        title="Extend level by 16 blocks"
+                        disabled={
+                          resizingWidth ||
+                          (isVertical
+                            ? sanitizeLevelHeight(levelMeta.height, true) >= MAX_LEVEL_HEIGHT
+                            : levelMeta.width >= MAX_LEVEL_WIDTH)
+                        }
+                        onClick={() => void handleQuickResizeDimension(16)}
+                        title={
+                          isVertical
+                            ? 'Extend level height by 16 blocks'
+                            : 'Extend level by 16 blocks'
+                        }
                         className="px-1.5 py-1 text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35 transition-colors cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
@@ -4110,57 +4390,102 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs font-semibold text-white">Level Length (Width)</div>
-                    <div className="text-[11px] text-slate-400">
-                      Extend or shorten how far your level stretches ({MIN_LEVEL_WIDTH}–{MAX_LEVEL_WIDTH} blocks)
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-white">
+                        {isVertical ? 'Level Height' : 'Level Length (Width)'}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-medium text-slate-400">
+                        {isVertical ? 'Vertical · Locked' : 'Horizontal · Locked'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {isVertical
+                        ? `Extend or shorten how tall your level reaches (${MIN_LEVEL_HEIGHT}–${MAX_LEVEL_HEIGHT} blocks)`
+                        : `Extend or shorten how far your level stretches (${MIN_LEVEL_WIDTH}–${MAX_LEVEL_WIDTH} blocks)`}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <input
                       type="number"
-                      min={MIN_LEVEL_WIDTH}
-                      max={MAX_LEVEL_WIDTH}
-                      value={editWidth}
-                      onChange={(e) => setEditWidth(Number(e.target.value))}
+                      min={isVertical ? MIN_LEVEL_HEIGHT : MIN_LEVEL_WIDTH}
+                      max={isVertical ? MAX_LEVEL_HEIGHT : MAX_LEVEL_WIDTH}
+                      value={isVertical ? editHeight : editWidth}
+                      onChange={(e) =>
+                        isVertical
+                          ? setEditHeight(Number(e.target.value))
+                          : setEditWidth(Number(e.target.value))
+                      }
                       className="w-20 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-sm font-mono-num text-white text-right focus:outline-none focus:border-emerald-400"
                     />
-                    <span className="text-xs font-mono-num text-slate-400">w</span>
+                    <span className="text-xs font-mono-num text-slate-400">
+                      {isVertical ? 'h' : 'w'}
+                    </span>
                   </div>
                 </div>
 
                 <input
                   type="range"
-                  min={MIN_LEVEL_WIDTH}
-                  max={MAX_LEVEL_WIDTH}
+                  min={isVertical ? MIN_LEVEL_HEIGHT : MIN_LEVEL_WIDTH}
+                  max={isVertical ? MAX_LEVEL_HEIGHT : MAX_LEVEL_WIDTH}
                   step={8}
-                  value={sanitizeLevelWidth(editWidth)}
-                  onChange={(e) => setEditWidth(Number(e.target.value))}
-                  className="w-full accent-emerald-400 cursor-pointer"
+                  value={
+                    isVertical
+                      ? sanitizeLevelHeight(editHeight, true)
+                      : sanitizeLevelWidth(editWidth)
+                  }
+                  onChange={(e) =>
+                    isVertical
+                      ? setEditHeight(Number(e.target.value))
+                      : setEditWidth(Number(e.target.value))
+                  }
+                  className={`w-full cursor-pointer ${
+                    isVertical ? 'accent-cyan-400' : 'accent-emerald-400'
+                  }`}
                 />
 
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  {LEVEL_LENGTH_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setEditWidth(preset)}
-                      className={`px-2 py-1 rounded-md text-[11px] font-mono-num font-semibold border transition-colors cursor-pointer ${
-                        sanitizeLevelWidth(editWidth) === preset
-                          ? 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
-                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
-                      }`}
-                    >
-                      {preset}w
-                    </button>
-                  ))}
+                  {LEVEL_LENGTH_PRESETS.map((preset) => {
+                    const active = isVertical
+                      ? sanitizeLevelHeight(editHeight, true) === preset
+                      : sanitizeLevelWidth(editWidth) === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() =>
+                          isVertical ? setEditHeight(preset) : setEditWidth(preset)
+                        }
+                        className={`px-2 py-1 rounded-md text-[11px] font-mono-num font-semibold border transition-colors cursor-pointer ${
+                          active
+                            ? isVertical
+                              ? 'bg-cyan-400/15 border-cyan-400 text-cyan-300'
+                              : 'bg-emerald-400/15 border-emerald-400 text-emerald-300'
+                            : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        {preset}
+                        {isVertical ? 'h' : 'w'}
+                      </button>
+                    );
+                  })}
                 </div>
 
-                {sanitizeLevelWidth(editWidth) < sanitizeLevelWidth(levelMeta.width) && (
-                  <p className="text-[11px] text-amber-300">
-                    Shortening the level will trim any blocks placed beyond column{' '}
-                    {sanitizeLevelWidth(editWidth)}.
-                  </p>
-                )}
+                {isVertical
+                  ? sanitizeLevelHeight(editHeight, true) <
+                      sanitizeLevelHeight(levelMeta.height, true) && (
+                      <p className="text-[11px] text-amber-300">
+                        Shortening the level height will trim any blocks in the top{' '}
+                        {sanitizeLevelHeight(levelMeta.height, true) -
+                          sanitizeLevelHeight(editHeight, true)}{' '}
+                        rows.
+                      </p>
+                    )
+                  : sanitizeLevelWidth(editWidth) < sanitizeLevelWidth(levelMeta.width) && (
+                      <p className="text-[11px] text-amber-300">
+                        Shortening the level will trim any blocks placed beyond column{' '}
+                        {sanitizeLevelWidth(editWidth)}.
+                      </p>
+                    )}
               </div>
 
               <div className="space-y-2">

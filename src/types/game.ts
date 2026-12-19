@@ -3,6 +3,10 @@ export const LEVEL_WIDTH = 64;
 export const MIN_LEVEL_WIDTH = 24;
 export const MAX_LEVEL_WIDTH = 256;
 export const LEVEL_HEIGHT = 32;
+export const VERTICAL_LEVEL_WIDTH = 32;
+export const MIN_LEVEL_HEIGHT = 24;
+export const MAX_LEVEL_HEIGHT = 256;
+export const DEFAULT_VERTICAL_HEIGHT = 64;
 export const MAX_TILES_PER_LEVEL = 4500;
 
 export type TileCode =
@@ -411,7 +415,7 @@ export function tileKey(x: number, y: number): string {
 export function parseTileKey(
   key: string,
   maxWidth = MAX_LEVEL_WIDTH,
-  maxHeight = LEVEL_HEIGHT
+  maxHeight = MAX_LEVEL_HEIGHT
 ): { x: number; y: number } | null {
   const parts = key.split('_');
   if (parts.length !== 2) return null;
@@ -440,6 +444,7 @@ export interface LevelRecord {
   theme: LevelTheme;
   width: number;
   height: number;
+  isVertical?: boolean;
   ownerId: string;
   ownerName: string;
   isPublic: boolean;

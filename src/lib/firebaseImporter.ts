@@ -5,10 +5,12 @@ import {
   LEVEL_HEIGHT,
   LevelRecord,
   TileCode,
+  VERTICAL_LEVEL_WIDTH,
 } from '../types/game';
 import { auth, db, isQuotaExceededError, googleProvider } from './firebase';
 import {
   sanitizeBgTilesMap,
+  sanitizeLevelHeight,
   sanitizeLevelWidth,
   sanitizeTheme,
   sanitizeTilesMap,
@@ -22,16 +24,20 @@ function firestoreDocToLevel(id: string, data: Record<string, unknown>): LevelRe
     data.bgTiles && typeof data.bgTiles === 'object'
       ? (data.bgTiles as Record<string, BgTileCode>)
       : {};
-  const width = sanitizeLevelWidth(data.width);
-  const cleanTiles = sanitizeTilesMap(rawTiles, width);
-  const cleanBgTiles = sanitizeBgTilesMap(rawBgTiles, width, cleanTiles);
+  const isVertical =
+    Boolean(data.isVertical) || (typeof data.height === 'number' && data.height > LEVEL_HEIGHT);
+  const width = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(data.width);
+  const height = sanitizeLevelHeight(data.height, isVertical);
+  const cleanTiles = sanitizeTilesMap(rawTiles, width, height);
+  const cleanBgTiles = sanitizeBgTilesMap(rawBgTiles, width, cleanTiles, height);
 
   return {
     id,
     title: typeof data.title === 'string' ? data.title : 'Untitled Course',
     theme: sanitizeTheme(typeof data.theme === 'string' ? data.theme : 'meadow'),
     width,
-    height: typeof data.height === 'number' ? data.height : LEVEL_HEIGHT,
+    height,
+    isVertical,
     ownerId: typeof data.ownerId === 'string' ? data.ownerId : '',
     ownerName: typeof data.ownerName === 'string' ? data.ownerName : 'Creator',
     isPublic: Boolean(data.isPublic),
@@ -88,11 +94,15 @@ export function collectBrowserCachedLevels(): LevelRecord[] {
           tiles?: Record<string, TileCode>;
           bgTiles?: Record<string, BgTileCode>;
           width?: number;
+          height?: number;
+          isVertical?: boolean;
         };
-        const width = sanitizeLevelWidth(draft.width ?? lvl.width);
-        const tiles = sanitizeTilesMap(draft.tiles ?? lvl.tiles, width);
-        const bgTiles = sanitizeBgTilesMap(draft.bgTiles ?? lvl.bgTiles, width, tiles);
-        byId.set(id, { ...lvl, width, tiles, bgTiles });
+        const isVertical = Boolean(draft.isVertical ?? lvl.isVertical);
+        const width = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(draft.width ?? lvl.width);
+        const height = sanitizeLevelHeight(draft.height ?? lvl.height, isVertical);
+        const tiles = sanitizeTilesMap(draft.tiles ?? lvl.tiles, width, height);
+        const bgTiles = sanitizeBgTilesMap(draft.bgTiles ?? lvl.bgTiles, width, tiles, height);
+        byId.set(id, { ...lvl, width, height, isVertical, tiles, bgTiles });
       } catch {
         // Ignore malformed draft
       }

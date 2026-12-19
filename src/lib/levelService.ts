@@ -2,23 +2,28 @@ import type { User } from '@supabase/supabase-js';
 import {
   AVATAR_COLORS,
   BgTileCode,
+  DEFAULT_VERTICAL_HEIGHT,
   FgTileCode,
   LEVEL_HEIGHT,
   LEVEL_WIDTH,
   LevelDoorTarget,
   LevelRecord,
   LevelTheme,
+  MAX_LEVEL_HEIGHT,
   MAX_LEVEL_WIDTH,
   MAX_TILES_PER_LEVEL,
+  MIN_LEVEL_HEIGHT,
   MIN_LEVEL_WIDTH,
   PlayerProfile,
   TileCode,
   VALID_BG_TILE_CODES,
   VALID_FG_TILE_CODES,
   VALID_TILE_CODES,
+  VERTICAL_LEVEL_WIDTH,
   blocksBackgroundTile,
   isSolidTile,
   parseTileKey,
+  tileKey,
 } from '../types/game';
 import { formatSupabaseError, supabase } from './supabase';
 
@@ -66,16 +71,42 @@ export function sanitizeLevelWidth(raw: unknown): number {
   return Math.max(MIN_LEVEL_WIDTH, Math.min(MAX_LEVEL_WIDTH, Math.round(num)));
 }
 
+export function sanitizeLevelHeight(raw: unknown, isVertical = false): number {
+  if (!isVertical) return LEVEL_HEIGHT;
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_VERTICAL_HEIGHT;
+  return Math.max(MIN_LEVEL_HEIGHT, Math.min(MAX_LEVEL_HEIGHT, Math.round(num)));
+}
+
+export function shiftTileMapVertically<T>(
+  map: Record<string, T> | undefined,
+  deltaY: number,
+  maxWidth: number,
+  nextHeight: number
+): Record<string, T> {
+  const shifted: Record<string, T> = {};
+  if (!map || typeof map !== 'object') return shifted;
+  for (const [key, val] of Object.entries(map)) {
+    const pos = parseTileKey(key, MAX_LEVEL_WIDTH, MAX_LEVEL_HEIGHT);
+    if (!pos) continue;
+    const ny = pos.y + deltaY;
+    if (pos.x < 0 || pos.x >= maxWidth || ny < 0 || ny >= nextHeight) continue;
+    shifted[tileKey(pos.x, ny)] = val;
+  }
+  return shifted;
+}
+
 export function sanitizeTilesMap(
   tiles: Record<string, TileCode> | undefined,
-  maxWidth = MAX_LEVEL_WIDTH
+  maxWidth = MAX_LEVEL_WIDTH,
+  maxHeight = MAX_LEVEL_HEIGHT
 ): Record<string, TileCode> {
   const clean: Record<string, TileCode> = {};
   if (!tiles || typeof tiles !== 'object') return clean;
   let count = 0;
   for (const [key, val] of Object.entries(tiles)) {
     if (count >= MAX_TILES_PER_LEVEL) break;
-    if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
+    if (!parseTileKey(key, maxWidth, maxHeight)) continue;
     if (!VALID_TILE_CODES.has(val)) continue;
     clean[key] = val;
     count++;
@@ -86,14 +117,15 @@ export function sanitizeTilesMap(
 export function sanitizeBgTilesMap(
   bgTiles: Record<string, BgTileCode> | undefined,
   maxWidth = MAX_LEVEL_WIDTH,
-  mainTiles?: Record<string, TileCode>
+  mainTiles?: Record<string, TileCode>,
+  maxHeight = MAX_LEVEL_HEIGHT
 ): Record<string, BgTileCode> {
   const clean: Record<string, BgTileCode> = {};
   if (!bgTiles || typeof bgTiles !== 'object') return clean;
   let count = 0;
   for (const [key, val] of Object.entries(bgTiles)) {
     if (count >= MAX_TILES_PER_LEVEL) break;
-    if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
+    if (!parseTileKey(key, maxWidth, maxHeight)) continue;
     if (!VALID_BG_TILE_CODES.has(val)) continue;
     // Bridges ('p'), gravity fields, and interactive tiles are allowed on top of background blocks;
     // only solid full-cell terrain blocks ('g', 's', 'i') block background tiles on the same cell.
@@ -107,14 +139,15 @@ export function sanitizeBgTilesMap(
 export function sanitizeFgTilesMap(
   fgTiles: Record<string, FgTileCode> | undefined,
   maxWidth = MAX_LEVEL_WIDTH,
-  mainTiles?: Record<string, TileCode>
+  mainTiles?: Record<string, TileCode>,
+  maxHeight = MAX_LEVEL_HEIGHT
 ): Record<string, FgTileCode> {
   const clean: Record<string, FgTileCode> = {};
   if (!fgTiles || typeof fgTiles !== 'object') return clean;
   let count = 0;
   for (const [key, val] of Object.entries(fgTiles)) {
     if (count >= MAX_TILES_PER_LEVEL) break;
-    if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
+    if (!parseTileKey(key, maxWidth, maxHeight)) continue;
     if (!VALID_FG_TILE_CODES.has(val)) continue;
     // Secret foreground covers can sit over empty space, background walls, bridges, coins, etc.,
     // but not on top of solid full-cell terrain blocks ('g', 's', 'i').
@@ -128,12 +161,13 @@ export function sanitizeFgTilesMap(
 export function sanitizeDoorTargetsMap(
   doorTargets: Record<string, LevelDoorTarget> | undefined,
   maxWidth = MAX_LEVEL_WIDTH,
-  mainTiles?: Record<string, TileCode>
+  mainTiles?: Record<string, TileCode>,
+  maxHeight = MAX_LEVEL_HEIGHT
 ): Record<string, LevelDoorTarget> {
   const clean: Record<string, LevelDoorTarget> = {};
   if (!doorTargets || typeof doorTargets !== 'object') return clean;
   for (const [key, val] of Object.entries(doorTargets)) {
-    if (!parseTileKey(key, maxWidth, LEVEL_HEIGHT)) continue;
+    if (!parseTileKey(key, maxWidth, maxHeight)) continue;
     if (mainTiles && mainTiles[key] !== 'ld') continue;
     if (!val || typeof val.levelId !== 'string' || !val.levelId.trim()) continue;
     clean[key] = {
@@ -146,11 +180,35 @@ export function sanitizeDoorTargetsMap(
 
 const FG_STORAGE_PREFIX = 'fg:';
 const DOOR_STORAGE_PREFIX = 'door:';
+const META_STORAGE_PREFIX = 'meta:';
+const META_ORIENTATION_KEY = 'meta:orientation';
+const META_HEIGHT_KEY = 'meta:height';
+
+function extractVerticalMetaFromDb(
+  rawCombined: Record<string, string> | null | undefined,
+  rowHeight: unknown
+): { isVertical: boolean; height: number } {
+  const isVerticalFromMeta =
+    rawCombined && typeof rawCombined === 'object' && rawCombined[META_ORIENTATION_KEY] === 'vertical';
+  if (isVerticalFromMeta) {
+    const rawMetaHeight = rawCombined[META_HEIGHT_KEY];
+    const parsedMeta = rawMetaHeight != null ? Number(rawMetaHeight) : NaN;
+    const height = Number.isFinite(parsedMeta)
+      ? sanitizeLevelHeight(parsedMeta, true)
+      : sanitizeLevelHeight(rowHeight, true);
+    return { isVertical: true, height };
+  }
+  if (typeof rowHeight === 'number' && Number.isFinite(rowHeight) && rowHeight > LEVEL_HEIGHT) {
+    return { isVertical: true, height: sanitizeLevelHeight(rowHeight, true) };
+  }
+  return { isVertical: false, height: LEVEL_HEIGHT };
+}
 
 function encodeBgAndFgForDb(
   bgTiles: Record<string, BgTileCode>,
   fgTiles: Record<string, FgTileCode> = {},
-  doorTargets: Record<string, LevelDoorTarget> = {}
+  doorTargets: Record<string, LevelDoorTarget> = {},
+  verticalMeta?: { isVertical?: boolean; height?: number }
 ): Record<string, string> {
   const combined: Record<string, string> = {};
   for (const [k, v] of Object.entries(bgTiles)) {
@@ -164,12 +222,17 @@ function encodeBgAndFgForDb(
       combined[`${DOOR_STORAGE_PREFIX}${k}`] = `${target.levelId}|${target.levelTitle}`;
     }
   }
+  if (verticalMeta?.isVertical) {
+    combined[META_ORIENTATION_KEY] = 'vertical';
+    combined[META_HEIGHT_KEY] = String(sanitizeLevelHeight(verticalMeta.height, true));
+  }
   return combined;
 }
 
 function decodeBgAndFgFromDb(
   rawCombined: Record<string, string> | null | undefined,
   maxWidth: number,
+  maxHeight: number,
   cleanMainTiles: Record<string, TileCode>
 ): {
   bgTiles: Record<string, BgTileCode>;
@@ -181,7 +244,9 @@ function decodeBgAndFgFromDb(
   const rawDoors: Record<string, LevelDoorTarget> = {};
   if (rawCombined && typeof rawCombined === 'object') {
     for (const [k, v] of Object.entries(rawCombined)) {
-      if (k.startsWith(FG_STORAGE_PREFIX)) {
+      if (k.startsWith(META_STORAGE_PREFIX)) {
+        continue;
+      } else if (k.startsWith(FG_STORAGE_PREFIX)) {
         rawFg[k.slice(FG_STORAGE_PREFIX.length)] = v as FgTileCode;
       } else if (k.startsWith(DOOR_STORAGE_PREFIX) && typeof v === 'string') {
         const sep = v.indexOf('|');
@@ -194,9 +259,9 @@ function decodeBgAndFgFromDb(
     }
   }
   return {
-    bgTiles: sanitizeBgTilesMap(rawBg, maxWidth, cleanMainTiles),
-    fgTiles: sanitizeFgTilesMap(rawFg, maxWidth, cleanMainTiles),
-    doorTargets: sanitizeDoorTargetsMap(rawDoors, maxWidth, cleanMainTiles),
+    bgTiles: sanitizeBgTilesMap(rawBg, maxWidth, cleanMainTiles, maxHeight),
+    fgTiles: sanitizeFgTilesMap(rawFg, maxWidth, cleanMainTiles, maxHeight),
+    doorTargets: sanitizeDoorTargetsMap(rawDoors, maxWidth, cleanMainTiles, maxHeight),
   };
 }
 
@@ -344,12 +409,23 @@ export function saveLocalLevelDraft(
   bgTiles: Record<string, BgTileCode>,
   width: number,
   fgTiles: Record<string, FgTileCode> = {},
-  doorTargets: Record<string, LevelDoorTarget> = {}
+  doorTargets: Record<string, LevelDoorTarget> = {},
+  height = LEVEL_HEIGHT,
+  isVertical = false
 ): void {
   try {
     window.localStorage.setItem(
       `${LOCAL_DRAFT_PREFIX}${levelId}`,
-      JSON.stringify({ tiles, bgTiles, fgTiles, doorTargets, width, savedAt: Date.now() })
+      JSON.stringify({
+        tiles,
+        bgTiles,
+        fgTiles,
+        doorTargets,
+        width,
+        height,
+        isVertical,
+        savedAt: Date.now(),
+      })
     );
   } catch {
     // Ignore storage errors
@@ -388,19 +464,21 @@ interface SupabaseLevelRow {
 }
 
 function rowToLevel(row: SupabaseLevelRow): LevelRecord {
-  const width = sanitizeLevelWidth(row.width);
-  const cleanTiles = sanitizeTilesMap(row.tiles ?? {}, width);
+  const { isVertical, height } = extractVerticalMetaFromDb(row.bg_tiles, row.height);
+  const width = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(row.width);
+  const cleanTiles = sanitizeTilesMap(row.tiles ?? {}, width, height);
   const {
     bgTiles: cleanBgTiles,
     fgTiles: cleanFgTiles,
     doorTargets: cleanDoorTargets,
-  } = decodeBgAndFgFromDb(row.bg_tiles, width, cleanTiles);
+  } = decodeBgAndFgFromDb(row.bg_tiles, width, height, cleanTiles);
   return {
     id: row.id,
     title: typeof row.title === 'string' ? row.title : 'Untitled Course',
     theme: sanitizeTheme(typeof row.theme === 'string' ? row.theme : 'meadow'),
     width,
-    height: typeof row.height === 'number' ? row.height : LEVEL_HEIGHT,
+    height,
+    isVertical,
     ownerId: typeof row.owner_id === 'string' ? row.owner_id : '',
     ownerName: typeof row.owner_name === 'string' ? row.owner_name : 'Creator',
     isPublic: Boolean(row.is_public),
@@ -591,6 +669,8 @@ export async function createNewLevel(params: {
   title: string;
   theme: LevelTheme;
   width?: number;
+  height?: number;
+  isVertical?: boolean;
   isPublic: boolean;
   allowCollab: boolean;
   requireAllCoins?: boolean;
@@ -603,10 +683,12 @@ export async function createNewLevel(params: {
   const id = generateLevelId();
   const cleanTitle = sanitizeTitle(params.title);
   const cleanTheme = sanitizeTheme(params.theme);
-  const cleanWidth = sanitizeLevelWidth(params.width);
-  const cleanTiles = sanitizeTilesMap(params.tiles, cleanWidth);
-  const cleanBgTiles = sanitizeBgTilesMap(params.bgTiles, cleanWidth, cleanTiles);
-  const cleanFgTiles = sanitizeFgTilesMap(params.fgTiles, cleanWidth, cleanTiles);
+  const isVertical = Boolean(params.isVertical);
+  const cleanWidth = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(params.width);
+  const cleanHeight = sanitizeLevelHeight(params.height, isVertical);
+  const cleanTiles = sanitizeTilesMap(params.tiles, cleanWidth, cleanHeight);
+  const cleanBgTiles = sanitizeBgTilesMap(params.bgTiles, cleanWidth, cleanTiles, cleanHeight);
+  const cleanFgTiles = sanitizeFgTilesMap(params.fgTiles, cleanWidth, cleanTiles, cleanHeight);
   const requireAllCoins = Boolean(params.requireAllCoins);
   const allowDoubleJump = Boolean(params.allowDoubleJump);
   const timeLimitSec = sanitizeTimeLimitSec(params.timeLimitSec);
@@ -616,7 +698,7 @@ export async function createNewLevel(params: {
     title: cleanTitle,
     theme: cleanTheme,
     width: cleanWidth,
-    height: LEVEL_HEIGHT,
+    height: cleanHeight,
     owner_id: params.owner.uid,
     owner_name: sanitizeUsername(params.owner.username),
     is_public: params.isPublic,
@@ -625,25 +707,29 @@ export async function createNewLevel(params: {
     allow_double_jump: allowDoubleJump,
     time_limit_sec: timeLimitSec,
     tiles: cleanTiles,
-    bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles),
+    bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles, {}, { isVertical, height: cleanHeight }),
     play_count: 0,
   };
 
-  let { data, error } = await supabase
-    .from('levels')
-    .insert(insertPayload)
-    .select('*')
-    .single();
+  const executeInsert = async (payload: Record<string, unknown>) => {
+    let res = await supabase.from('levels').insert(payload).select('*').single();
+    if (res.error && isHeightCheckConstraintError(res.error) && isVertical && cleanHeight > 64) {
+      res = await supabase
+        .from('levels')
+        .insert({ ...payload, height: 64 })
+        .select('*')
+        .single();
+    }
+    return res;
+  };
+
+  let { data, error } = await executeInsert(insertPayload);
 
   if (error && isMissingDoubleJumpColumnError(error)) {
     if (!allowDoubleJump) {
       const { allow_double_jump: _omit, ...fallbackPayload } = insertPayload;
       void _omit;
-      const retry = await supabase
-        .from('levels')
-        .insert(fallbackPayload)
-        .select('*')
-        .single();
+      const retry = await executeInsert(fallbackPayload);
       data = retry.data;
       error = retry.error;
     } else {
@@ -682,10 +768,12 @@ export async function importLevelsToSupabase(
       const id = sanitizeLevelId(
         raw.id && !raw.id.startsWith('local_starter_') ? raw.id : generateLevelId()
       );
-      const cleanWidth = sanitizeLevelWidth(raw.width);
-      const cleanTiles = sanitizeTilesMap(raw.tiles, cleanWidth);
-      const cleanBgTiles = sanitizeBgTilesMap(raw.bgTiles, cleanWidth, cleanTiles);
-      const cleanFgTiles = sanitizeFgTilesMap(raw.fgTiles, cleanWidth, cleanTiles);
+      const isVertical = Boolean(raw.isVertical) || (typeof raw.height === 'number' && raw.height > LEVEL_HEIGHT);
+      const cleanWidth = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(raw.width);
+      const cleanHeight = sanitizeLevelHeight(raw.height, isVertical);
+      const cleanTiles = sanitizeTilesMap(raw.tiles, cleanWidth, cleanHeight);
+      const cleanBgTiles = sanitizeBgTilesMap(raw.bgTiles, cleanWidth, cleanTiles, cleanHeight);
+      const cleanFgTiles = sanitizeFgTilesMap(raw.fgTiles, cleanWidth, cleanTiles, cleanHeight);
       const bestMs =
         typeof raw.bestTimeMs === 'number' && Number.isFinite(raw.bestTimeMs)
           ? Math.max(100, Math.min(36000000, Math.round(raw.bestTimeMs)))
@@ -712,7 +800,7 @@ export async function importLevelsToSupabase(
         title: sanitizeTitle(raw.title),
         theme: sanitizeTheme(raw.theme),
         width: cleanWidth,
-        height: LEVEL_HEIGHT,
+        height: cleanHeight,
         owner_id: owner.uid,
         owner_name: sanitizeUsername(owner.username),
         is_public: Boolean(raw.isPublic),
@@ -721,7 +809,7 @@ export async function importLevelsToSupabase(
         allow_double_jump: Boolean(raw.allowDoubleJump),
         time_limit_sec: sanitizeTimeLimitSec(raw.timeLimitSec),
         tiles: cleanTiles,
-        bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles),
+        bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles, {}, { isVertical, height: cleanHeight }),
         play_count: typeof raw.playCount === 'number' && raw.playCount >= 0 ? Math.round(raw.playCount) : 0,
         best_time_ms: bestMs,
         best_time_player_id: null,
@@ -731,10 +819,17 @@ export async function importLevelsToSupabase(
             : null,
       };
       let { error } = await supabase.from('levels').insert(importRow);
+      if (error && isHeightCheckConstraintError(error) && isVertical && cleanHeight > 64) {
+        const retryH = await supabase.from('levels').insert({ ...importRow, height: 64 });
+        error = retryH.error;
+      }
       if (error && isMissingDoubleJumpColumnError(error)) {
         const { allow_double_jump: _omit, ...fallbackImportRow } = importRow;
         void _omit;
-        const retry = await supabase.from('levels').insert(fallbackImportRow);
+        let retry = await supabase.from('levels').insert(fallbackImportRow);
+        if (retry.error && isHeightCheckConstraintError(retry.error) && isVertical && cleanHeight > 64) {
+          retry = await supabase.from('levels').insert({ ...fallbackImportRow, height: 64 });
+        }
         error = retry.error;
       }
 
@@ -767,19 +862,25 @@ export async function saveLevelTiles(
   bgTiles: Record<string, BgTileCode> = {},
   maxWidth = MAX_LEVEL_WIDTH,
   fgTiles: Record<string, FgTileCode> = {},
-  doorTargets: Record<string, LevelDoorTarget> = {}
+  doorTargets: Record<string, LevelDoorTarget> = {},
+  maxHeight = LEVEL_HEIGHT,
+  isVertical = false
 ): Promise<void> {
-  const cleanWidth = sanitizeLevelWidth(maxWidth);
-  const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
-  const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
-  const cleanFgTiles = sanitizeFgTilesMap(fgTiles, cleanWidth, cleanTiles);
-  const cleanDoorTargets = sanitizeDoorTargetsMap(doorTargets, cleanWidth, cleanTiles);
+  const cleanWidth = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(maxWidth);
+  const cleanHeight = sanitizeLevelHeight(maxHeight, isVertical);
+  const cleanTiles = sanitizeTilesMap(tiles, cleanWidth, cleanHeight);
+  const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles, cleanHeight);
+  const cleanFgTiles = sanitizeFgTilesMap(fgTiles, cleanWidth, cleanTiles, cleanHeight);
+  const cleanDoorTargets = sanitizeDoorTargetsMap(doorTargets, cleanWidth, cleanTiles, cleanHeight);
 
   const { error } = await supabase
     .from('levels')
     .update({
       tiles: cleanTiles,
-      bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles, cleanDoorTargets),
+      bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles, cleanDoorTargets, {
+        isVertical,
+        height: cleanHeight,
+      }),
       best_time_ms: null,
       best_time_player_id: null,
       best_time_player_name: null,
@@ -799,12 +900,21 @@ function isMissingDoubleJumpColumnError(err: unknown): boolean {
   return (e.code === 'PGRST204' || e.code === '42703') && msg.includes('allow_double_jump');
 }
 
+function isHeightCheckConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string; details?: string };
+  const msg = `${e.message ?? ''} ${e.details ?? ''}`.toLowerCase();
+  return e.code === '23514' && msg.includes('height');
+}
+
 export async function updateLevelSettings(
   levelId: string,
   updates: {
     title: string;
     theme: LevelTheme;
     width: number;
+    height?: number;
+    isVertical?: boolean;
     isPublic: boolean;
     allowCollab: boolean;
     requireAllCoins: boolean;
@@ -816,12 +926,15 @@ export async function updateLevelSettings(
     doorTargets?: Record<string, LevelDoorTarget>;
   }
 ): Promise<void> {
-  const cleanWidth = sanitizeLevelWidth(updates.width);
+  const isVertical = Boolean(updates.isVertical);
+  const cleanWidth = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(updates.width);
+  const cleanHeight = sanitizeLevelHeight(updates.height, isVertical);
   const allowDoubleJump = Boolean(updates.allowDoubleJump);
   const payload: Record<string, unknown> = {
     title: sanitizeTitle(updates.title),
     theme: sanitizeTheme(updates.theme),
     width: cleanWidth,
+    ...(isVertical ? { height: cleanHeight } : {}),
     is_public: updates.isPublic,
     allow_collab: updates.allowCollab,
     require_all_coins: Boolean(updates.requireAllCoins),
@@ -835,22 +948,36 @@ export async function updateLevelSettings(
 
   let cleanedMain: Record<string, TileCode> | undefined;
   if (updates.tiles) {
-    cleanedMain = sanitizeTilesMap(updates.tiles, cleanWidth);
+    cleanedMain = sanitizeTilesMap(updates.tiles, cleanWidth, cleanHeight);
     payload.tiles = cleanedMain;
   }
   if (updates.bgTiles || updates.fgTiles || updates.doorTargets) {
-    const cleanBg = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedMain);
-    const cleanFg = sanitizeFgTilesMap(updates.fgTiles, cleanWidth, cleanedMain);
-    const cleanDoors = sanitizeDoorTargetsMap(updates.doorTargets, cleanWidth, cleanedMain);
-    payload.bg_tiles = encodeBgAndFgForDb(cleanBg, cleanFg, cleanDoors);
+    const cleanBg = sanitizeBgTilesMap(updates.bgTiles, cleanWidth, cleanedMain, cleanHeight);
+    const cleanFg = sanitizeFgTilesMap(updates.fgTiles, cleanWidth, cleanedMain, cleanHeight);
+    const cleanDoors = sanitizeDoorTargetsMap(updates.doorTargets, cleanWidth, cleanedMain, cleanHeight);
+    payload.bg_tiles = encodeBgAndFgForDb(cleanBg, cleanFg, cleanDoors, {
+      isVertical,
+      height: cleanHeight,
+    });
   }
 
-  let { error } = await supabase.from('levels').update(payload).eq('id', levelId);
+  const executeUpdate = async (p: Record<string, unknown>) => {
+    let res = await supabase.from('levels').update(p).eq('id', levelId);
+    if (res.error && isHeightCheckConstraintError(res.error) && isVertical && cleanHeight > 64) {
+      res = await supabase
+        .from('levels')
+        .update({ ...p, height: 64 })
+        .eq('id', levelId);
+    }
+    return res;
+  };
+
+  let { error } = await executeUpdate(payload);
   if (error && isMissingDoubleJumpColumnError(error)) {
     if (!allowDoubleJump) {
       const { allow_double_jump: _omit, ...fallbackPayload } = payload;
       void _omit;
-      const retry = await supabase.from('levels').update(fallbackPayload).eq('id', levelId);
+      const retry = await executeUpdate(fallbackPayload);
       error = retry.error;
     } else {
       throw new Error(
@@ -877,10 +1004,10 @@ export async function updateLevelWidth(
   doorTargets: Record<string, LevelDoorTarget>;
 }> {
   const cleanWidth = sanitizeLevelWidth(width);
-  const cleanTiles = sanitizeTilesMap(tiles, cleanWidth);
-  const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles);
-  const cleanFgTiles = sanitizeFgTilesMap(fgTiles, cleanWidth, cleanTiles);
-  const cleanDoorTargets = sanitizeDoorTargetsMap(doorTargets, cleanWidth, cleanTiles);
+  const cleanTiles = sanitizeTilesMap(tiles, cleanWidth, LEVEL_HEIGHT);
+  const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles, LEVEL_HEIGHT);
+  const cleanFgTiles = sanitizeFgTilesMap(fgTiles, cleanWidth, cleanTiles, LEVEL_HEIGHT);
+  const cleanDoorTargets = sanitizeDoorTargetsMap(doorTargets, cleanWidth, cleanTiles, LEVEL_HEIGHT);
 
   const { error } = await supabase
     .from('levels')
@@ -897,6 +1024,61 @@ export async function updateLevelWidth(
 
   if (error) {
     throw new Error(formatSupabaseError(error, 'Could not resize level length.'));
+  }
+
+  return {
+    tiles: cleanTiles,
+    bgTiles: cleanBgTiles,
+    fgTiles: cleanFgTiles,
+    doorTargets: cleanDoorTargets,
+  };
+}
+
+export async function updateLevelHeight(
+  levelId: string,
+  height: number,
+  tiles: Record<string, TileCode>,
+  bgTiles: Record<string, BgTileCode> = {},
+  fgTiles: Record<string, FgTileCode> = {},
+  doorTargets: Record<string, LevelDoorTarget> = {}
+): Promise<{
+  tiles: Record<string, TileCode>;
+  bgTiles: Record<string, BgTileCode>;
+  fgTiles: Record<string, FgTileCode>;
+  doorTargets: Record<string, LevelDoorTarget>;
+}> {
+  const cleanWidth = VERTICAL_LEVEL_WIDTH;
+  const cleanHeight = sanitizeLevelHeight(height, true);
+  const cleanTiles = sanitizeTilesMap(tiles, cleanWidth, cleanHeight);
+  const cleanBgTiles = sanitizeBgTilesMap(bgTiles, cleanWidth, cleanTiles, cleanHeight);
+  const cleanFgTiles = sanitizeFgTilesMap(fgTiles, cleanWidth, cleanTiles, cleanHeight);
+  const cleanDoorTargets = sanitizeDoorTargetsMap(doorTargets, cleanWidth, cleanTiles, cleanHeight);
+
+  const updatePayload = {
+    width: cleanWidth,
+    height: cleanHeight,
+    tiles: cleanTiles,
+    bg_tiles: encodeBgAndFgForDb(cleanBgTiles, cleanFgTiles, cleanDoorTargets, {
+      isVertical: true,
+      height: cleanHeight,
+    }),
+    best_time_ms: null,
+    best_time_player_id: null,
+    best_time_player_name: null,
+    updated_at: new Date().toISOString(),
+  };
+
+  let { error } = await supabase.from('levels').update(updatePayload).eq('id', levelId);
+  if (error && isHeightCheckConstraintError(error) && cleanHeight > 64) {
+    const retry = await supabase
+      .from('levels')
+      .update({ ...updatePayload, height: 64 })
+      .eq('id', levelId);
+    error = retry.error;
+  }
+
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Could not resize level height.'));
   }
 
   return {
