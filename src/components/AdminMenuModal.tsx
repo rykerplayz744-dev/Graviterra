@@ -142,8 +142,9 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
                 <div className="min-w-0">
                   <div className="text-sm font-semibold text-white">Squirt Gun</div>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Equips a squirt gun in Play Mode. Click anywhere on screen (outside the level
-                    editor) to squirt water drops that deal knockback to friends.
+                    Equips a squirt gun in Play Mode. Left-click to squirt water drops with light
+                    knockback, or right-click to blast a straight hydro beam that sends players
+                    flying.
                   </p>
                 </div>
               </div>

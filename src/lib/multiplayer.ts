@@ -28,6 +28,7 @@ export interface SquirtEvent {
   vy: number;
   gravX: number;
   gravY: number;
+  beam?: boolean;
 }
 
 export interface MultiplayerCallbacks {
@@ -256,6 +257,7 @@ export class MultiplayerSession {
             vy: clampNum(msg.vy, -1600, 1600, 0),
             gravX,
             gravY,
+            beam: Boolean(msg.beam),
           });
         }
       };
@@ -465,6 +467,7 @@ export class MultiplayerSession {
         vy: clampNum(p.vy, -1600, 1600, 0),
         gravX,
         gravY,
+        beam: Boolean(p.beam),
       });
     });
 
@@ -657,6 +660,7 @@ export class MultiplayerSession {
       vy: Math.round(event.vy),
       gravX: event.gravX,
       gravY: event.gravY,
+      beam: Boolean(event.beam),
     };
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'player:squirt', ...payload }));

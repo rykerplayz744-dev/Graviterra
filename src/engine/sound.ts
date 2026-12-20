@@ -164,6 +164,18 @@ class SoundSynth {
     this.tone(760, 1080, 0.055, 'triangle', 0.06, 0.02);
   }
 
+  public playWaterBeam() {
+    this.tone(240, 1180, 0.14, 'sawtooth', 0.095, 0);
+    this.tone(620, 1480, 0.16, 'triangle', 0.08, 0.015);
+    this.tone(180, 95, 0.18, 'sine', 0.11, 0.03);
+  }
+
+  public playWaterBeamHit() {
+    this.tone(190, 68, 0.22, 'sawtooth', 0.12, 0);
+    this.tone(520, 1260, 0.12, 'triangle', 0.09, 0.01);
+    this.tone(980, 320, 0.15, 'sine', 0.085, 0.04);
+  }
+
   public playDoorWarp() {
     this.tone(392, 587.33, 0.14, 'sine', 0.11, 0);
     this.tone(587.33, 880, 0.18, 'triangle', 0.1, 0.06);

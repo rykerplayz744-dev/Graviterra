@@ -393,6 +393,7 @@ async function boot() {
         const vy = boundNumber(data.vy, -1600, 1600, 0);
         const gravX = data.gravX === -1 || data.gravX === 1 ? data.gravX : 0;
         const gravY = gravX === 0 ? (data.gravY === -1 ? -1 : 1) : 0;
+        const beam = Boolean(data.beam);
         sendToRoom(
           room,
           {
@@ -405,6 +406,7 @@ async function boot() {
             vy,
             gravX,
             gravY,
+            beam,
           },
           session.uid
         );

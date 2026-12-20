@@ -291,6 +291,13 @@ interface WaterDrop {
   ownerUid: string;
   gravX: number;
   gravY: number;
+  beam?: boolean;
+}
+
+interface WaterBeamEffect {
+  points: Array<{ x: number; y: number }>;
+  life: number;
+  maxLife: number;
 }
 
 function drawSquirtGun(
@@ -360,28 +367,92 @@ function drawWaterDrop(
 ): void {
   const alpha = Math.max(0.15, Math.min(1, drop.life / Math.max(0.1, drop.maxLife * 0.45)));
   if (lowSpec) {
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillRect(drop.x - 2, drop.y - 2, 4, 4);
+    ctx.fillStyle = drop.beam ? '#e0f2fe' : '#38bdf8';
+    const sz = drop.beam ? 5 : 4;
+    ctx.fillRect(drop.x - sz * 0.5, drop.y - sz * 0.5, sz, sz);
     return;
   }
   const speed = Math.hypot(drop.vx, drop.vy);
   const angle = Math.atan2(drop.vy, drop.vx);
-  const stretch = 1 + Math.min(0.85, speed / 420);
+  const stretch = drop.beam
+    ? 1.8 + Math.min(2.2, speed / 340)
+    : 1 + Math.min(0.85, speed / 420);
 
   ctx.save();
   ctx.translate(drop.x, drop.y);
   ctx.rotate(angle);
   ctx.globalAlpha = alpha;
 
-  ctx.fillStyle = '#38bdf8';
+  ctx.fillStyle = drop.beam ? '#7dd3fc' : '#38bdf8';
   ctx.beginPath();
-  ctx.ellipse(0, 0, drop.radius * stretch, drop.radius * 0.78, 0, 0, Math.PI * 2);
+  ctx.ellipse(0, 0, drop.radius * stretch, drop.radius * (drop.beam ? 0.62 : 0.78), 0, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.fillStyle = '#e0f2fe';
+  ctx.fillStyle = drop.beam ? '#ffffff' : '#e0f2fe';
   ctx.beginPath();
   ctx.arc(drop.radius * 0.25, -drop.radius * 0.22, drop.radius * 0.34, 0, Math.PI * 2);
   ctx.fill();
+
+  ctx.restore();
+}
+
+function drawWaterBeam(
+  ctx: CanvasRenderingContext2D,
+  beam: WaterBeamEffect,
+  lowSpec: boolean
+): void {
+  if (beam.points.length < 2) return;
+  const ratio = Math.max(0, Math.min(1, beam.life / beam.maxLife));
+  const thickness = 0.45 + ratio * 0.75;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const tracePath = () => {
+    ctx.beginPath();
+    ctx.moveTo(beam.points[0].x, beam.points[0].y);
+    for (let i = 1; i < beam.points.length; i++) {
+      ctx.lineTo(beam.points[i].x, beam.points[i].y);
+    }
+  };
+
+  if (lowSpec) {
+    ctx.globalAlpha = ratio * 0.85;
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 6 * thickness;
+    tracePath();
+    ctx.stroke();
+
+    ctx.globalAlpha = ratio;
+    ctx.strokeStyle = '#e0f2fe';
+    ctx.lineWidth = 2.2 * thickness;
+    tracePath();
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  // Outer pressurized mist sheath
+  ctx.globalAlpha = ratio * 0.32;
+  ctx.strokeStyle = '#06b6d4';
+  ctx.lineWidth = 14 * thickness;
+  tracePath();
+  ctx.stroke();
+
+  // Main high-pressure hydro stream
+  ctx.globalAlpha = ratio * 0.85;
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 7.5 * thickness;
+  tracePath();
+  ctx.stroke();
+
+  // Intense bright white-cyan core
+  ctx.globalAlpha = Math.min(1, ratio * 1.15);
+  ctx.strokeStyle = '#f0f9ff';
+  ctx.lineWidth = 2.8 * thickness;
+  tracePath();
+  ctx.stroke();
 
   ctx.restore();
 }
@@ -500,8 +571,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const warpingRef = useRef<boolean>(false);
   const mouseWorldRef = useRef<{ x: number; y: number } | null>(null);
   const waterDropsRef = useRef<WaterDrop[]>([]);
+  const waterBeamsRef = useRef<WaterBeamEffect[]>([]);
   const squirtRecoilRef = useRef<number>(0);
   const lastWaterKbAtRef = useRef<number>(0);
+  const lastWaterBeamKbAtRef = useRef<number>(0);
   const lastRemoteSplashSoundRef = useRef<number>(0);
 
   const fgAlphaMapRef = useRef<Map<string, number>>(new Map());
@@ -2398,16 +2471,27 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         setTransport(nextTransport);
       },
       onPlayerSquirt: (ev: SquirtEvent) => {
-        spawnWaterBurstRef.current?.(
-          ev.x,
-          ev.y,
-          ev.angle,
-          ev.vx,
-          ev.vy,
-          ev.gravX,
-          ev.gravY,
-          ev.uid
-        );
+        if (ev.beam) {
+          fireWaterBeamRef.current?.(
+            ev.x,
+            ev.y,
+            ev.angle,
+            ev.gravX,
+            ev.gravY,
+            ev.uid
+          );
+        } else {
+          spawnWaterBurstRef.current?.(
+            ev.x,
+            ev.y,
+            ev.angle,
+            ev.vx,
+            ev.vy,
+            ev.gravX,
+            ev.gravY,
+            ev.uid
+          );
+        }
       },
     });
     mpSessionRef.current = session;
@@ -2737,8 +2821,223 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     spawnWaterBurstRef.current = spawnWaterBurst;
   }, [spawnWaterBurst]);
 
+  const applyBeamLaunchToLocal = useCallback(
+    (player: LocalPlayer, nx: number, ny: number, hitX: number, hitY: number) => {
+      const now = performance.now();
+      if (now - lastWaterBeamKbAtRef.current < 160) return;
+      lastWaterBeamKbAtRef.current = now;
+      lastWaterKbAtRef.current = now;
+
+      const push = 920;
+      const lift = 420;
+      let nextVx = player.vx * 0.35 + nx * push - player.gravX * lift;
+      let nextVy = player.vy * 0.35 + ny * push - player.gravY * lift;
+      const maxBeamKb = 1320;
+      const mag = Math.hypot(nextVx, nextVy);
+      if (mag > maxBeamKb) {
+        const scale = maxBeamKb / mag;
+        nextVx *= scale;
+        nextVy *= scale;
+      }
+
+      player.vx = nextVx;
+      player.vy = nextVy;
+      player.grounded = false;
+      player.squashX = 0.72;
+      player.squashY = 1.28;
+      if (!lowSpec && !noGpu) {
+        cameraRef.current.shake = Math.max(cameraRef.current.shake, 7.5);
+      }
+      soundFX.playWaterBeamHit();
+      if (!noGpu) {
+        spawnParticles(
+          particlesRef.current,
+          hitX,
+          hitY,
+          lowSpec ? 6 : 16,
+          '#bae6fd',
+          260,
+          3.4
+        );
+      }
+    },
+    [lowSpec, noGpu]
+  );
+
+  const fireWaterBeam = useCallback(
+    (
+      originX: number,
+      originY: number,
+      aimAngle: number,
+      gravX: number,
+      gravY: number,
+      ownerUid: string
+    ) => {
+      const worldW = levelWidthRef.current * TILE_SIZE;
+      const worldH = levelHeightRef.current * TILE_SIZE;
+      const player = playerRef.current;
+      const canHitLocal =
+        modeRef.current === 'play' &&
+        !player.finished &&
+        !player.failed &&
+        ownerUid !== profile.uid;
+
+      // Subtle random jitter + very light gravity sag so it feels like a mostly-straight pressurized water beam
+      const beamAngle = aimAngle + (Math.random() - 0.5) * 0.022;
+      const dirX = Math.cos(beamAngle);
+      const dirY = Math.sin(beamAngle);
+      const maxDist = 760;
+      const stepDist = 10;
+
+      const points: Array<{ x: number; y: number }> = [{ x: originX, y: originY }];
+      let endX = originX;
+      let endY = originY;
+      let hitSolidWall = false;
+      let hitLocal = false;
+      const hitRemotes = new Set<string>();
+      const now = performance.now();
+
+      for (let dist = stepDist; dist <= maxDist; dist += stepDist) {
+        const sag = 0.00009 * dist * dist;
+        const px = originX + dirX * dist + gravX * sag;
+        const py = originY + dirY * dist + gravY * sag;
+
+        const outOfBounds = px < -24 || px > worldW + 24 || py < -24 || py > worldH + 24;
+        const tx = Math.floor(px / TILE_SIZE);
+        const ty = Math.floor(py / TILE_SIZE);
+        const solid = isSolidTile(tilesRef.current[tileKey(tx, ty)]);
+
+        if (outOfBounds || solid) {
+          endX = px;
+          endY = py;
+          hitSolidWall = solid;
+          points.push({ x: px, y: py });
+          break;
+        }
+
+        endX = px;
+        endY = py;
+        if (dist % 20 === 0 || dist + stepDist > maxDist) {
+          points.push({ x: px, y: py });
+        }
+
+        // Massive launch knockback if the beam blasts the local player
+        if (
+          canHitLocal &&
+          !hitLocal &&
+          Math.abs(px - player.x) <= player.halfW + 10 &&
+          Math.abs(py - player.y) <= player.halfH + 10
+        ) {
+          hitLocal = true;
+          applyBeamLaunchToLocal(player, dirX, dirY, px, py);
+        }
+
+        // Immediate splash feedback when blasting remote players
+        for (const [uid, peer] of remotePlayersRef.current) {
+          if (uid === ownerUid || peer.mode !== 'play' || hitRemotes.has(uid)) continue;
+          const vis = remoteVisualsRef.current.get(uid);
+          const rx = vis ? vis.x : peer.x;
+          const ry = vis ? vis.y : peer.y;
+          if (Math.abs(px - rx) <= 20 && Math.abs(py - ry) <= 22) {
+            hitRemotes.add(uid);
+            if (!noGpu) {
+              spawnParticles(
+                particlesRef.current,
+                px,
+                py,
+                lowSpec ? 5 : 14,
+                '#bae6fd',
+                240,
+                3.2
+              );
+            }
+            if (ownerUid === profile.uid && now - lastRemoteSplashSoundRef.current > 90) {
+              lastRemoteSplashSoundRef.current = now;
+              soundFX.playWaterBeamHit();
+            }
+          }
+        }
+      }
+
+      waterBeamsRef.current.push({
+        points,
+        life: 0.24,
+        maxLife: 0.24,
+      });
+      if (waterBeamsRef.current.length > 16) {
+        waterBeamsRef.current.splice(0, waterBeamsRef.current.length - 16);
+      }
+
+      // High-velocity pressurized water droplets streaking along the beam
+      const dropCount = lowSpec || noGpu ? 6 : 12;
+      const maxDrops = lowSpec || noGpu ? 44 : 110;
+      const beamLen = Math.hypot(endX - originX, endY - originY);
+      const staggerSpan = Math.min(84, beamLen * 0.45);
+      for (let i = 0; i < dropCount; i++) {
+        const spread = (Math.random() - 0.5) * 0.032;
+        const speed = 1040 + Math.random() * 200;
+        const a = beamAngle + spread;
+        const offset = (i / Math.max(1, dropCount)) * staggerSpan;
+        const maxLife = 0.42 + Math.random() * 0.22;
+        waterDropsRef.current.push({
+          x: originX + dirX * offset + (Math.random() - 0.5) * 2,
+          y: originY + dirY * offset + (Math.random() - 0.5) * 2,
+          vx: Math.cos(a) * speed,
+          vy: Math.sin(a) * speed,
+          life: maxLife,
+          maxLife,
+          radius: 2.8 + Math.random() * 1.4,
+          ownerUid,
+          gravX,
+          gravY,
+          beam: true,
+        });
+      }
+      if (waterDropsRef.current.length > maxDrops) {
+        waterDropsRef.current.splice(0, waterDropsRef.current.length - maxDrops);
+      }
+
+      if (!noGpu) {
+        spawnParticles(
+          particlesRef.current,
+          originX,
+          originY,
+          lowSpec ? 3 : 7,
+          '#e0f2fe',
+          150,
+          2.6
+        );
+        if (hitSolidWall) {
+          spawnParticles(
+            particlesRef.current,
+            endX,
+            endY,
+            lowSpec ? 4 : 10,
+            '#7dd3fc',
+            180,
+            2.8
+          );
+        }
+      }
+    },
+    [applyBeamLaunchToLocal, lowSpec, noGpu, profile.uid]
+  );
+
+  const fireWaterBeamRef = useRef(fireWaterBeam);
+  useEffect(() => {
+    fireWaterBeamRef.current = fireWaterBeam;
+  }, [fireWaterBeam]);
+
   const stepWaterDrops = useCallback(
     (dt: number, player: LocalPlayer) => {
+      const beams = waterBeamsRef.current;
+      for (let i = beams.length - 1; i >= 0; i--) {
+        beams[i].life -= dt;
+        if (beams[i].life <= 0) {
+          beams.splice(i, 1);
+        }
+      }
+
       const drops = waterDropsRef.current;
       if (drops.length === 0) return;
       const worldW = levelWidthRef.current * TILE_SIZE;
@@ -2749,8 +3048,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       for (let i = drops.length - 1; i >= 0; i--) {
         const d = drops[i];
-        d.vx += d.gravX * 520 * dt;
-        d.vy += d.gravY * 520 * dt;
+        const gravScale = d.beam ? 0.08 : 1;
+        d.vx += d.gravX * 520 * gravScale * dt;
+        d.vy += d.gravY * 520 * gravScale * dt;
         d.x += d.vx * dt;
         d.y += d.vy * dt;
         d.life -= dt;
@@ -2759,49 +3059,54 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         if (
           canHitLocal &&
           d.ownerUid !== profile.uid &&
-          Math.abs(d.x - player.x) <= player.halfW + 7 &&
-          Math.abs(d.y - player.y) <= player.halfH + 7
+          Math.abs(d.x - player.x) <= player.halfW + (d.beam ? 10 : 7) &&
+          Math.abs(d.y - player.y) <= player.halfH + (d.beam ? 10 : 7)
         ) {
           const speed = Math.hypot(d.vx, d.vy) || 1;
           const nx = d.vx / speed;
           const ny = d.vy / speed;
-          const freshBurst = now - lastWaterKbAtRef.current > 95;
-          const push = freshBurst ? 140 : 36;
-          const lift = freshBurst ? 110 : 24;
 
-          const nextVx = player.vx + nx * push - player.gravX * lift;
-          const nextVy = player.vy + ny * push - player.gravY * lift;
-          const maxKb = 460;
-          player.vx =
-            Math.abs(nextVx) > maxKb && Math.abs(nextVx) > Math.abs(player.vx)
-              ? Math.sign(nextVx) * maxKb
-              : nextVx;
-          player.vy =
-            Math.abs(nextVy) > maxKb && Math.abs(nextVy) > Math.abs(player.vy)
-              ? Math.sign(nextVy) * maxKb
-              : nextVy;
+          if (d.beam) {
+            applyBeamLaunchToLocal(player, nx, ny, d.x, d.y);
+          } else {
+            const freshBurst = now - lastWaterKbAtRef.current > 95;
+            const push = freshBurst ? 140 : 36;
+            const lift = freshBurst ? 110 : 24;
 
-          if (freshBurst) {
-            player.grounded = false;
-            player.squashX = 0.84;
-            player.squashY = 1.16;
-            if (!lowSpec && !noGpu) {
-              cameraRef.current.shake = Math.max(cameraRef.current.shake, 2.5);
+            const nextVx = player.vx + nx * push - player.gravX * lift;
+            const nextVy = player.vy + ny * push - player.gravY * lift;
+            const maxKb = 460;
+            player.vx =
+              Math.abs(nextVx) > maxKb && Math.abs(nextVx) > Math.abs(player.vx)
+                ? Math.sign(nextVx) * maxKb
+                : nextVx;
+            player.vy =
+              Math.abs(nextVy) > maxKb && Math.abs(nextVy) > Math.abs(player.vy)
+                ? Math.sign(nextVy) * maxKb
+                : nextVy;
+
+            if (freshBurst) {
+              player.grounded = false;
+              player.squashX = 0.84;
+              player.squashY = 1.16;
+              if (!lowSpec && !noGpu) {
+                cameraRef.current.shake = Math.max(cameraRef.current.shake, 2.5);
+              }
+              soundFX.playWaterHit();
+              lastWaterKbAtRef.current = now;
             }
-            soundFX.playWaterHit();
-            lastWaterKbAtRef.current = now;
-          }
 
-          if (!noGpu) {
-            spawnParticles(
-              particlesRef.current,
-              d.x,
-              d.y,
-              lowSpec ? 2 : 5,
-              '#7dd3fc',
-              115,
-              2.6
-            );
+            if (!noGpu) {
+              spawnParticles(
+                particlesRef.current,
+                d.x,
+                d.y,
+                lowSpec ? 2 : 5,
+                '#7dd3fc',
+                115,
+                2.6
+              );
+            }
           }
           drops.splice(i, 1);
           continue;
@@ -2822,14 +3127,18 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                 d.x,
                 d.y,
                 lowSpec ? 2 : 5,
-                '#7dd3fc',
-                110,
+                d.beam ? '#bae6fd' : '#7dd3fc',
+                d.beam ? 180 : 110,
                 2.5
               );
             }
             if (d.ownerUid === profile.uid && now - lastRemoteSplashSoundRef.current > 95) {
               lastRemoteSplashSoundRef.current = now;
-              soundFX.playWaterHit();
+              if (d.beam) {
+                soundFX.playWaterBeamHit();
+              } else {
+                soundFX.playWaterHit();
+              }
             }
             break;
           }
@@ -2860,11 +3169,11 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
     },
-    [lowSpec, noGpu, profile.uid]
+    [applyBeamLaunchToLocal, lowSpec, noGpu, profile.uid]
   );
 
   const squirtWaterBurst = useCallback(
-    (targetWx: number, targetWy: number) => {
+    (targetWx: number, targetWy: number, isBeam = false) => {
       const player = playerRef.current;
       const dx = targetWx - player.x;
       const dy = targetWy - player.y;
@@ -2874,32 +3183,55 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       if (Math.abs(dx) > 4) {
         player.facing = dx >= 0 ? 1 : -1;
       }
-      squirtRecoilRef.current = 1.0;
+      squirtRecoilRef.current = isBeam ? 1.6 : 1.0;
 
       const nozzleX = player.x + Math.cos(aimAngle) * 18;
       const nozzleY = player.y + Math.sin(aimAngle) * 18;
-      spawnWaterBurst(
-        nozzleX,
-        nozzleY,
-        aimAngle,
-        player.vx,
-        player.vy,
-        player.gravX,
-        player.gravY,
-        profile.uid
-      );
-      mpSessionRef.current?.sendSquirt({
-        x: nozzleX,
-        y: nozzleY,
-        angle: aimAngle,
-        vx: player.vx,
-        vy: player.vy,
-        gravX: player.gravX,
-        gravY: player.gravY,
-      });
-      soundFX.playSquirt();
+      if (isBeam) {
+        fireWaterBeam(
+          nozzleX,
+          nozzleY,
+          aimAngle,
+          player.gravX,
+          player.gravY,
+          profile.uid
+        );
+        mpSessionRef.current?.sendSquirt({
+          x: nozzleX,
+          y: nozzleY,
+          angle: aimAngle,
+          vx: player.vx,
+          vy: player.vy,
+          gravX: player.gravX,
+          gravY: player.gravY,
+          beam: true,
+        });
+        soundFX.playWaterBeam();
+      } else {
+        spawnWaterBurst(
+          nozzleX,
+          nozzleY,
+          aimAngle,
+          player.vx,
+          player.vy,
+          player.gravX,
+          player.gravY,
+          profile.uid
+        );
+        mpSessionRef.current?.sendSquirt({
+          x: nozzleX,
+          y: nozzleY,
+          angle: aimAngle,
+          vx: player.vx,
+          vy: player.vy,
+          gravX: player.gravX,
+          gravY: player.gravY,
+          beam: false,
+        });
+        soundFX.playSquirt();
+      }
     },
-    [profile.uid, spawnWaterBurst]
+    [fireWaterBeam, profile.uid, spawnWaterBurst]
   );
 
   // Isolated Game Loop:
@@ -3155,7 +3487,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           (p) => p.mode === 'play' && p.squirtGun
         );
         const showLocalGun = modeRef.current === 'play' && squirtGunEnabledRef.current;
-        if (showLocalGun || hasRemoteGun || waterDropsRef.current.length > 0) {
+        if (
+          showLocalGun ||
+          hasRemoteGun ||
+          waterDropsRef.current.length > 0 ||
+          waterBeamsRef.current.length > 0
+        ) {
           const frag = document.createDocumentFragment();
           const appendGun = (gx: number, gy: number, angle: number) => {
             const gunEl = document.createElement('div');
@@ -3188,15 +3525,34 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               );
             }
           }
+          for (const beam of waterBeamsRef.current) {
+            const ratio = Math.max(0.2, Math.min(1, beam.life / beam.maxLife));
+            for (const pt of beam.points) {
+              const segEl = document.createElement('div');
+              segEl.style.position = 'absolute';
+              segEl.style.left = `${Math.round(pt.x - 4)}px`;
+              segEl.style.top = `${Math.round(pt.y - 4)}px`;
+              segEl.style.width = '8px';
+              segEl.style.height = '8px';
+              segEl.style.borderRadius = '4px';
+              segEl.style.backgroundColor = '#38bdf8';
+              segEl.style.border = '1px solid #f0f9ff';
+              segEl.style.opacity = ratio.toFixed(2);
+              segEl.style.pointerEvents = 'none';
+              frag.appendChild(segEl);
+            }
+          }
           for (const d of waterDropsRef.current) {
             const dropEl = document.createElement('div');
             dropEl.style.position = 'absolute';
-            dropEl.style.left = `${Math.round(d.x - 3)}px`;
-            dropEl.style.top = `${Math.round(d.y - 3)}px`;
-            dropEl.style.width = '6px';
-            dropEl.style.height = '6px';
-            dropEl.style.borderRadius = '3px';
-            dropEl.style.backgroundColor = '#38bdf8';
+            const size = d.beam ? 7 : 6;
+            const half = Math.floor(size / 2);
+            dropEl.style.left = `${Math.round(d.x - half)}px`;
+            dropEl.style.top = `${Math.round(d.y - half)}px`;
+            dropEl.style.width = `${size}px`;
+            dropEl.style.height = `${size}px`;
+            dropEl.style.borderRadius = `${half}px`;
+            dropEl.style.backgroundColor = d.beam ? '#e0f2fe' : '#38bdf8';
             dropEl.style.pointerEvents = 'none';
             frag.appendChild(dropEl);
           }
@@ -3921,7 +4277,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
       }
 
-      // Draw active Squirt Gun water drops
+      // Draw active Squirt Gun hydro beams & water drops
+      for (const beam of waterBeamsRef.current) {
+        drawWaterBeam(ctx, beam, lowSpec);
+      }
       for (const drop of waterDropsRef.current) {
         drawWaterDrop(ctx, drop, lowSpec);
       }
@@ -4329,8 +4688,13 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
 
     if (modeRef.current !== 'build') {
-      if (squirtGunEnabledRef.current && !adminMenuOpenRef.current && e.button === 0 && worldPt) {
-        squirtWaterBurst(worldPt.x, worldPt.y);
+      if (squirtGunEnabledRef.current && !adminMenuOpenRef.current && worldPt) {
+        if (e.button === 0) {
+          squirtWaterBurst(worldPt.x, worldPt.y, false);
+        } else if (e.button === 2) {
+          e.preventDefault();
+          squirtWaterBurst(worldPt.x, worldPt.y, true);
+        }
       }
       return;
     }
