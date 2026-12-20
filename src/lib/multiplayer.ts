@@ -55,6 +55,10 @@ export interface LocalPlayerSnapshot {
   selectedTile: EditorTool;
   squirtGun?: boolean;
   squirtAngle?: number;
+  grappleGun?: boolean;
+  grappleActive?: boolean;
+  grappleX?: number;
+  grappleY?: number;
 }
 
 const VALID_ANIM_STATES = new Set<LocalPlayerSnapshot['animState']>([
@@ -385,6 +389,10 @@ export class MultiplayerSession {
         selectedTile: prev?.selectedTile ?? 'g',
         squirtGun: Boolean(p.squirtGun),
         squirtAngle: clampNum(p.squirtAngle, -Math.PI * 2, Math.PI * 2, prev?.squirtAngle ?? 0),
+        grappleGun: Boolean(p.grappleGun),
+        grappleActive: Boolean(p.grappleActive),
+        grappleX: p.grappleActive ? clampNum(p.grappleX, -400, 9000, prev?.grappleX ?? 0) : undefined,
+        grappleY: p.grappleActive ? clampNum(p.grappleY, -400, 9000, prev?.grappleY ?? 0) : undefined,
         emote: prev?.emote,
         emoteUntil: prev?.emoteUntil,
         lastSeen: Date.now(),
@@ -506,6 +514,11 @@ export class MultiplayerSession {
       prev.cursorTileX !== next.cursorTileX ||
       prev.cursorTileY !== next.cursorTileY ||
       Boolean(prev.squirtGun) !== Boolean(next.squirtGun) ||
+      Boolean(prev.grappleGun) !== Boolean(next.grappleGun) ||
+      Boolean(prev.grappleActive) !== Boolean(next.grappleActive) ||
+      (Boolean(next.grappleActive) &&
+        (Math.abs((prev.grappleX ?? 0) - (next.grappleX ?? 0)) >= 3 ||
+          Math.abs((prev.grappleY ?? 0) - (next.grappleY ?? 0)) >= 3)) ||
       Math.abs((prev.squirtAngle ?? 0) - (next.squirtAngle ?? 0)) >= 0.14 ||
       Math.abs(prev.x - next.x) >= posEps ||
       Math.abs(prev.y - next.y) >= posEps ||
@@ -574,6 +587,10 @@ export class MultiplayerSession {
           cursorTileY: snapshot.cursorTileY,
           squirtGun: Boolean(snapshot.squirtGun),
           squirtAngle: Number((snapshot.squirtAngle ?? 0).toFixed(2)),
+          grappleGun: Boolean(snapshot.grappleGun),
+          grappleActive: Boolean(snapshot.grappleActive),
+          grappleX: snapshot.grappleActive ? Math.round(snapshot.grappleX ?? 0) : 0,
+          grappleY: snapshot.grappleActive ? Math.round(snapshot.grappleY ?? 0) : 0,
         },
       });
     }

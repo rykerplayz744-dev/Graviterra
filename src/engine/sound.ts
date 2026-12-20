@@ -176,6 +176,20 @@ class SoundSynth {
     this.tone(980, 320, 0.15, 'sine', 0.085, 0.04);
   }
 
+  public playGrappleFire() {
+    this.tone(340, 860, 0.09, 'sawtooth', 0.075, 0);
+    this.tone(980, 420, 0.07, 'triangle', 0.06, 0.02);
+  }
+
+  public playGrappleLatch() {
+    this.tone(720, 1320, 0.055, 'square', 0.075, 0);
+    this.tone(1140, 880, 0.08, 'triangle', 0.08, 0.025);
+  }
+
+  public playGrappleDetach() {
+    this.tone(520, 260, 0.07, 'sine', 0.07, 0);
+  }
+
   public playDoorWarp() {
     this.tone(392, 587.33, 0.14, 'sine', 0.11, 0);
     this.tone(587.33, 880, 0.18, 'triangle', 0.1, 0.06);

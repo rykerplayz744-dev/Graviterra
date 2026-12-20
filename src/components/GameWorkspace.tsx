@@ -87,6 +87,7 @@ import {
 } from '../engine/noGpuDom';
 import { TileSwatch } from './TileSwatch';
 import {
+  Anchor,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -204,6 +205,7 @@ interface GameWorkspaceProps {
   startInPlayMode: boolean;
   perfMode: PerfMode;
   squirtGunEnabled?: boolean;
+  grappleGunEnabled?: boolean;
   ignoreTimeLimit?: boolean;
   adminMenuOpen?: boolean;
   activeDoorTarget?: LevelDoorTarget | null;
@@ -298,6 +300,25 @@ interface WaterBeamEffect {
   points: Array<{ x: number; y: number }>;
   life: number;
   maxLife: number;
+}
+
+const GRAPPLE_MAX_RANGE = 480;
+const GRAPPLE_MIN_LENGTH = 26;
+const GRAPPLE_HOOK_SPEED = 1320;
+const GRAPPLE_RETRACT_SPEED = 1650;
+
+interface GrappleState {
+  phase: 'flying' | 'latched' | 'retracting';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  length: number;
+  anchorTx: number;
+  anchorTy: number;
+  whipTime: number;
+  deathsAtStart: number;
 }
 
 function drawSquirtGun(
@@ -457,6 +478,196 @@ function drawWaterBeam(
   ctx.restore();
 }
 
+function drawGrappleGun(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  aimAngle: number,
+  recoil: number,
+  hookLoaded: boolean,
+  lowSpec: boolean
+): void {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(aimAngle);
+  const flipY = Math.cos(aimAngle) < 0 ? -1 : 1;
+  ctx.scale(1, flipY);
+  const kick = -recoil * 3.5;
+
+  if (lowSpec) {
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(4 + kick, -4, 15, 7);
+    ctx.fillStyle = '#f97316';
+    ctx.fillRect(8 + kick, -3, 6, 5);
+    if (hookLoaded) {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(19 + kick, -4, 4, 7);
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Grip handle
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.roundRect(5 + kick, 2, 5, 8, 2);
+  ctx.fill();
+
+  // Heavy steel launcher body
+  ctx.fillStyle = '#475569';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.roundRect(3 + kick, -4.5, 16, 7.5, 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Safety-orange stripe & winch spool
+  ctx.fillStyle = '#f97316';
+  ctx.beginPath();
+  ctx.arc(10 + kick, -5.5, 3.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath();
+  ctx.arc(10 + kick, -5.5, 1.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#fb923c';
+  ctx.fillRect(12 + kick, -2.5, 5, 3);
+
+  // Loaded 3-prong steel claw in muzzle
+  if (hookLoaded) {
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(19 + kick, -0.8);
+    ctx.lineTo(24 + kick, -0.8);
+    ctx.moveTo(21.5 + kick, -0.8);
+    ctx.lineTo(19 + kick, -4.5);
+    ctx.moveTo(21.5 + kick, -0.8);
+    ctx.lineTo(19 + kick, 3);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function sampleGrappleRopePoints(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  ropeLength: number,
+  gravX: number,
+  gravY: number,
+  whipTime: number,
+  segments: number
+): Array<{ x: number; y: number }> {
+  const dx = endX - startX;
+  const dy = endY - startY;
+  const dist = Math.hypot(dx, dy) || 1;
+  const perpX = -dy / dist;
+  const perpY = dx / dist;
+
+  // Natural catenary sag when slack + subtle launch whip ripple
+  const slack = Math.max(0, ropeLength - dist);
+  const sagMag = Math.min(44, Math.sqrt(Math.max(0, ropeLength * ropeLength - dist * dist)) * 0.22);
+  const whipAmp = whipTime > 0 ? Math.min(8, whipTime * 18) : 0;
+
+  const pts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const arch = Math.sin(t * Math.PI);
+    const wave = whipAmp > 0 ? Math.sin(t * Math.PI * 3 - whipTime * 32) * arch * whipAmp : 0;
+    const sag = slack > 2 ? arch * sagMag : 0;
+    pts.push({
+      x: startX + dx * t + gravX * sag + perpX * wave,
+      y: startY + dy * t + gravY * sag + perpY * wave,
+    });
+  }
+  return pts;
+}
+
+function drawGrappleRopeAndHook(
+  ctx: CanvasRenderingContext2D,
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  hookAngle: number,
+  ropeLength: number,
+  gravX: number,
+  gravY: number,
+  whipTime: number,
+  latched: boolean,
+  lowSpec: boolean
+): void {
+  const pts = sampleGrappleRopePoints(
+    startX,
+    startY,
+    endX,
+    endY,
+    ropeLength,
+    gravX,
+    gravY,
+    whipTime,
+    lowSpec ? 6 : 14
+  );
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const trace = () => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+  };
+
+  // Dark steel outer cable outline
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = lowSpec ? 3.5 : 4.2;
+  trace();
+  ctx.stroke();
+
+  // Inner braided rope cable (warm steel/amber tint when taut)
+  ctx.strokeStyle = latched ? '#fbbf24' : '#cbd5e1';
+  ctx.lineWidth = lowSpec ? 1.8 : 2.1;
+  trace();
+  ctx.stroke();
+
+  // 3-prong grapple claw at hook tip
+  ctx.translate(endX, endY);
+  ctx.rotate(hookAngle);
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 3.6;
+  ctx.beginPath();
+  ctx.moveTo(-4, 0);
+  ctx.lineTo(4, 0);
+  ctx.moveTo(2, 0);
+  ctx.lineTo(-4, -6);
+  ctx.moveTo(2, 0);
+  ctx.lineTo(-4, 6);
+  ctx.stroke();
+
+  ctx.strokeStyle = latched ? '#f97316' : '#f1f5f9';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.moveTo(-4, 0);
+  ctx.lineTo(4, 0);
+  ctx.moveTo(2, 0);
+  ctx.lineTo(-4, -6);
+  ctx.moveTo(2, 0);
+  ctx.lineTo(-4, 6);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
 export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   initialLevel,
   profile,
@@ -464,6 +675,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   startInPlayMode,
   perfMode,
   squirtGunEnabled = false,
+  grappleGunEnabled = false,
   ignoreTimeLimit = false,
   adminMenuOpen = false,
   activeDoorTarget = null,
@@ -565,6 +777,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   });
   const activeDoorTargetRef = useRef<LevelDoorTarget | null>(activeDoorTarget);
   const squirtGunEnabledRef = useRef<boolean>(squirtGunEnabled);
+  const grappleGunEnabledRef = useRef<boolean>(grappleGunEnabled);
   const ignoreTimeLimitRef = useRef<boolean>(ignoreTimeLimit);
   const adminMenuOpenRef = useRef<boolean>(adminMenuOpen);
   const onWarpToLevelRef = useRef(onWarpToLevel);
@@ -573,6 +786,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const waterDropsRef = useRef<WaterDrop[]>([]);
   const waterBeamsRef = useRef<WaterBeamEffect[]>([]);
   const squirtRecoilRef = useRef<number>(0);
+  const grappleRef = useRef<GrappleState | null>(null);
+  const grappleRecoilRef = useRef<number>(0);
+  const spaceJustPressedRef = useRef<boolean>(false);
   const lastWaterKbAtRef = useRef<number>(0);
   const lastWaterBeamKbAtRef = useRef<number>(0);
   const lastRemoteSplashSoundRef = useRef<number>(0);
@@ -718,6 +934,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     squirtGunEnabledRef.current = squirtGunEnabled;
   }, [squirtGunEnabled]);
   useEffect(() => {
+    grappleGunEnabledRef.current = grappleGunEnabled;
+    if (!grappleGunEnabled) {
+      grappleRef.current = null;
+    }
+  }, [grappleGunEnabled]);
+  useEffect(() => {
     ignoreTimeLimitRef.current = ignoreTimeLimit;
     if (ignoreTimeLimit && playerRef.current.failed) {
       playerRef.current.failed = false;
@@ -746,6 +968,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       pointerStateRef.current.painting = false;
       pointerStateRef.current.erasing = false;
       pointerStateRef.current.selectMode = 'none';
+      grappleRef.current = null;
       resetPlayerToStart(playerRef.current, tilesRef.current);
       setBannerNotice('The level creator turned off editing for other players.');
     }
@@ -1897,6 +2120,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     setMode(nextMode);
     if (nextMode === 'play') {
       setNewRecordAchieved(false);
+      grappleRef.current = null;
       resetPlayerToStart(playerRef.current, tilesRef.current);
       setHud((prev) => ({
         ...prev,
@@ -1946,6 +2170,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
   const handleRestartRun = useCallback(() => {
     setNewRecordAchieved(false);
+    grappleRef.current = null;
     resetPlayerToStart(playerRef.current, tilesRef.current);
     setHud((prev) => ({
       ...prev,
@@ -2653,6 +2878,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         (key === ' ' || key === 'w' || key === 'arrowup' || key === 's' || key === 'arrowdown') &&
         modeRef.current === 'play'
       ) {
+        if (key === ' ' && !keysHeldRef.current.has(' ')) {
+          spaceJustPressedRef.current = true;
+        }
         const isJumpKey =
           key === ' ' ||
           (playerRef.current.gravY === 1 && (key === 'w' || key === 'arrowup')) ||
@@ -3234,6 +3462,299 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     [fireWaterBeam, profile.uid, spawnWaterBurst]
   );
 
+  const canPlayerOccupyPos = (px: number, py: number, halfW: number, halfH: number): boolean => {
+    const minTx = Math.floor((px - halfW + 1) / TILE_SIZE);
+    const maxTx = Math.floor((px + halfW - 1) / TILE_SIZE);
+    const minTy = Math.floor((py - halfH + 1) / TILE_SIZE);
+    const maxTy = Math.floor((py + halfH - 1) / TILE_SIZE);
+    const tiles = tilesRef.current;
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        if (isSolidTile(tiles[tileKey(tx, ty)])) return false;
+      }
+    }
+    return true;
+  };
+
+  const fireGrappleHook = useCallback((targetWx: number, targetWy: number) => {
+    const player = playerRef.current;
+    if (player.finished || player.failed) return;
+    const dx = targetWx - player.x;
+    const dy = targetWy - player.y;
+    const aimAngle =
+      Math.hypot(dx, dy) > 1 ? Math.atan2(dy, dx) : player.facing === 1 ? 0 : Math.PI;
+    if (Math.abs(dx) > 4) {
+      player.facing = dx >= 0 ? 1 : -1;
+    }
+
+    const nozzleX = player.x + Math.cos(aimAngle) * 18;
+    const nozzleY = player.y + Math.sin(aimAngle) * 18;
+    grappleRecoilRef.current = 1.0;
+    grappleRef.current = {
+      phase: 'flying',
+      x: nozzleX,
+      y: nozzleY,
+      vx: Math.cos(aimAngle) * GRAPPLE_HOOK_SPEED,
+      vy: Math.sin(aimAngle) * GRAPPLE_HOOK_SPEED,
+      angle: aimAngle,
+      length: GRAPPLE_MAX_RANGE,
+      anchorTx: -1,
+      anchorTy: -1,
+      whipTime: 0.25,
+      deathsAtStart: player.deaths,
+    };
+    soundFX.playGrappleFire();
+  }, []);
+
+  const detachGrapple = useCallback(
+    (withJumpBoost: boolean) => {
+      const g = grappleRef.current;
+      if (!g) return;
+      const player = playerRef.current;
+      const wasLatched = g.phase === 'latched';
+      grappleRef.current = null;
+      if (wasLatched) {
+        if (withJumpBoost) {
+          // Classic grapple-sling launch opposite gravity while preserving swing momentum
+          const boost = 370;
+          if (player.gravY !== 0) {
+            const targetVy = -player.gravY * boost;
+            if (Math.sign(player.vy) !== Math.sign(targetVy) || Math.abs(player.vy) < boost) {
+              player.vy = targetVy;
+            }
+          } else if (player.gravX !== 0) {
+            const targetVx = -player.gravX * boost;
+            if (Math.sign(player.vx) !== Math.sign(targetVx) || Math.abs(player.vx) < boost) {
+              player.vx = targetVx;
+            }
+          }
+          player.grounded = false;
+          player.squashX = 0.8;
+          player.squashY = 1.22;
+          soundFX.playJump();
+        } else {
+          soundFX.playGrappleDetach();
+        }
+      }
+    },
+    []
+  );
+
+  const stepGrapplePhysics = useCallback(
+    (dt: number, player: LocalPlayer, held: Set<string>, spacePressed: boolean) => {
+      grappleRecoilRef.current = Math.max(0, grappleRecoilRef.current - dt * 8);
+      const g = grappleRef.current;
+      if (!g) return;
+
+      if (
+        modeRef.current !== 'play' ||
+        !grappleGunEnabledRef.current ||
+        player.finished ||
+        player.failed ||
+        player.deaths !== g.deathsAtStart
+      ) {
+        grappleRef.current = null;
+        return;
+      }
+
+      if (g.whipTime > 0) {
+        g.whipTime = Math.max(0, g.whipTime - dt);
+      }
+
+      const worldW = levelWidthRef.current * TILE_SIZE;
+      const worldH = levelHeightRef.current * TILE_SIZE;
+
+      if (g.phase === 'flying') {
+        const totalDist = Math.hypot(g.vx * dt, g.vy * dt);
+        const steps = Math.max(1, Math.ceil(totalDist / 8));
+        const subDt = dt / steps;
+        let latched = false;
+
+        for (let s = 0; s < steps; s++) {
+          g.x += g.vx * subDt;
+          g.y += g.vy * subDt;
+          const distFromPlayer = Math.hypot(g.x - player.x, g.y - player.y);
+          const outOfBounds = g.x < 0 || g.x > worldW || g.y < 0 || g.y > worldH;
+
+          const tx = Math.floor(g.x / TILE_SIZE);
+          const ty = Math.floor(g.y / TILE_SIZE);
+          const tileCode = tilesRef.current[tileKey(tx, ty)];
+          const canLatch = isSolidTile(tileCode) || tileCode === 'p';
+
+          if (canLatch) {
+            g.phase = 'latched';
+            g.anchorTx = tx;
+            g.anchorTy = ty;
+            g.length = Math.max(
+              GRAPPLE_MIN_LENGTH,
+              Math.min(GRAPPLE_MAX_RANGE, distFromPlayer * 0.94)
+            );
+            g.whipTime = 0.14;
+            latched = true;
+
+            // Gentle initial zip-tug so grappling from the floor smoothly lifts you into a swing
+            const toX = (g.x - player.x) / Math.max(1, distFromPlayer);
+            const toY = (g.y - player.y) / Math.max(1, distFromPlayer);
+            player.vx += toX * 115;
+            player.vy += toY * 115;
+            if (toY * player.gravY < -0.2 || toX * player.gravX < -0.2) {
+              player.grounded = false;
+            }
+            if (!lowSpec && !noGpu) {
+              cameraRef.current.shake = Math.max(cameraRef.current.shake, 2.2);
+              spawnParticles(particlesRef.current, g.x, g.y, 8, '#fb923c', 140, 2.4);
+            }
+            soundFX.playGrappleLatch();
+            break;
+          }
+
+          if (outOfBounds || distFromPlayer >= GRAPPLE_MAX_RANGE) {
+            g.phase = 'retracting';
+            break;
+          }
+        }
+        if (!latched && g.phase === 'flying') {
+          g.length = Math.hypot(g.x - player.x, g.y - player.y);
+        }
+        return;
+      }
+
+      if (g.phase === 'retracting') {
+        const dx = player.x - g.x;
+        const dy = player.y - g.y;
+        const dist = Math.hypot(dx, dy);
+        const step = GRAPPLE_RETRACT_SPEED * dt;
+        if (dist <= step + 18) {
+          grappleRef.current = null;
+        } else {
+          g.x += (dx / dist) * step;
+          g.y += (dy / dist) * step;
+          g.length = dist;
+        }
+        return;
+      }
+
+      // === LATCHED: Full 2D physics pendulum rope + swing pumping + reeling ===
+      if (spacePressed) {
+        detachGrapple(true);
+        return;
+      }
+
+      // Auto-retract if the anchored block was erased
+      const anchorCode = tilesRef.current[tileKey(g.anchorTx, g.anchorTy)];
+      if (!isSolidTile(anchorCode) && anchorCode !== 'p') {
+        g.phase = 'retracting';
+        soundFX.playGrappleDetach();
+        return;
+      }
+
+      const isVertGrav = player.gravY !== 0;
+      const reelIn = isVertGrav
+        ? held.has('w') || held.has('arrowup')
+        : (player.gravX === 1 && (held.has('a') || held.has('arrowleft'))) ||
+          (player.gravX === -1 && (held.has('d') || held.has('arrowright')));
+      const reelOut = isVertGrav
+        ? held.has('s') || held.has('arrowdown')
+        : (player.gravX === 1 && (held.has('d') || held.has('arrowright'))) ||
+          (player.gravX === -1 && (held.has('a') || held.has('arrowleft')));
+
+      if (reelIn) {
+        g.length = Math.max(GRAPPLE_MIN_LENGTH, g.length - 265 * dt);
+      } else if (reelOut) {
+        g.length = Math.min(GRAPPLE_MAX_RANGE, g.length + 230 * dt);
+      }
+
+      const dx = player.x - g.x;
+      const dy = player.y - g.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 0.001) return;
+
+      const nx = dx / dist;
+      const ny = dy / dist;
+      g.angle = Math.atan2(-dy, -dx);
+
+      // Tangential swing pumping (A/D in vertical gravity, W/S in horizontal gravity)
+      const pumpDir = isVertGrav
+        ? (held.has('d') || held.has('arrowright') ? 1 : 0) -
+          (held.has('a') || held.has('arrowleft') ? 1 : 0)
+        : (held.has('s') || held.has('arrowdown') ? 1 : 0) -
+          (held.has('w') || held.has('arrowup') ? 1 : 0);
+
+      if (pumpDir !== 0 && !player.grounded) {
+        // Tangent vector perpendicular to rope pointing in desired swing direction
+        const tx = -ny;
+        const ty = nx;
+        const desiredX = isVertGrav ? pumpDir : 0;
+        const desiredY = isVertGrav ? 0 : pumpDir;
+        const align = tx * desiredX + ty * desiredY;
+        const swingThrust = 430 * dt;
+        player.vx += tx * align * swingThrust;
+        player.vy += ty * align * swingThrust;
+      }
+
+      // Active winch pull when reeling in under tension
+      if (reelIn && dist >= g.length - 4) {
+        const pullSpeed = 240;
+        const towardVel = -(player.vx * nx + player.vy * ny);
+        if (towardVel < pullSpeed) {
+          const boost = Math.min(pullSpeed - towardVel, 980 * dt);
+          player.vx -= nx * boost;
+          player.vy -= ny * boost;
+        }
+        player.grounded = false;
+      }
+
+      // Enforce taut rope pendulum constraint when stretched beyond rope length
+      if (dist > g.length) {
+        const overshoot = dist - g.length;
+
+        // Cancel outward radial velocity so energy converts cleanly into pendulum swing!
+        const vRadial = player.vx * nx + player.vy * ny;
+        if (vRadial > 0) {
+          player.vx -= nx * vRadial;
+          player.vy -= ny * vRadial;
+        }
+
+        // Pull player back onto the rope arc without ever clipping through solid tiles
+        const pullMag = Math.min(overshoot, 20);
+        const targetX = player.x - nx * pullMag;
+        const targetY = player.y - ny * pullMag;
+        let blocked = false;
+        if (canPlayerOccupyPos(targetX, player.y, player.halfW, player.halfH)) {
+          player.x = targetX;
+        } else {
+          blocked = true;
+        }
+        if (canPlayerOccupyPos(player.x, targetY, player.halfW, player.halfH)) {
+          player.y = targetY;
+        } else {
+          blocked = true;
+        }
+
+        if (blocked && overshoot > 2) {
+          const spring = Math.min(320, overshoot * 14);
+          player.vx -= nx * spring * dt * 8;
+          player.vy -= ny * spring * dt * 8;
+        }
+
+        // Lift off ground when the rope pulls against gravity
+        if (ny * player.gravY > 0.2 || nx * player.gravX > 0.2) {
+          player.grounded = false;
+        }
+
+        // Keep swing speed exhilarating yet well-behaved for collision stepping
+        const speed = Math.hypot(player.vx, player.vy);
+        const maxSwingSpeed = 920;
+        if (speed > maxSwingSpeed) {
+          const scale = maxSwingSpeed / speed;
+          player.vx *= scale;
+          player.vy *= scale;
+        }
+      }
+    },
+    [detachGrapple, lowSpec, noGpu]
+  );
+
   // Isolated Game Loop:
   // - Standard Mode: 60fps 2D offscreen + WebGL Pixel Shader Compositor
   // - Low-End PC Mode: 30fps half-res 2D canvas (zero WebGL)
@@ -3302,16 +3823,21 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         }
 
         if (modeRef.current === 'play') {
+          const isLatched = grappleRef.current?.phase === 'latched';
+          const spacePressed = spaceJustPressedRef.current;
+          spaceJustPressedRef.current = false;
           const input = {
             left: held.has('a') || held.has('arrowleft'),
             right: held.has('d') || held.has('arrowright'),
             up: held.has('w') || held.has('arrowup'),
             down: held.has('s') || held.has('arrowdown'),
             jumpHeld:
-              held.has(' ') ||
-              (player.gravY === 1 && (held.has('w') || held.has('arrowup'))) ||
-              (player.gravY === -1 && (held.has('s') || held.has('arrowdown') || held.has('w') || held.has('arrowup'))),
-            jumpJustPressed: jumpJustPressedRef.current,
+              !isLatched &&
+              (held.has(' ') ||
+                (player.gravY === 1 && (held.has('w') || held.has('arrowup'))) ||
+                (player.gravY === -1 &&
+                  (held.has('s') || held.has('arrowdown') || held.has('w') || held.has('arrowup')))),
+            jumpJustPressed: !isLatched && jumpJustPressedRef.current,
           };
           jumpJustPressedRef.current = false;
 
@@ -3332,6 +3858,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             }
           );
           particlesRef.current.length = 0;
+
+          stepGrapplePhysics(dt, player, held, spacePressed);
 
           if (simEvents.goalLockedTouched && now - lastGoalLockedNoticeRef.current > 2200) {
             lastGoalLockedNoticeRef.current = now;
@@ -3369,6 +3897,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           }
         } else {
           jumpJustPressedRef.current = false;
+          spaceJustPressedRef.current = false;
+          if (grappleRef.current) grappleRef.current = null;
           const panSpeed = 460;
           const hasSelection = Boolean(selectionRef.current);
           if (held.has('a') || (!hasSelection && held.has('arrowleft'))) cam.x -= panSpeed * dt;
@@ -3381,11 +3911,15 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
         stepWaterDrops(dt, player);
 
-        const localSquirtAngle = mouseWorldRef.current
-          ? Math.atan2(mouseWorldRef.current.y - player.y, mouseWorldRef.current.x - player.x)
-          : player.facing === 1
-          ? 0
-          : Math.PI;
+        const localGrapple = grappleRef.current;
+        const localSquirtAngle =
+          localGrapple && grappleGunEnabledRef.current
+            ? Math.atan2(localGrapple.y - player.y, localGrapple.x - player.x)
+            : mouseWorldRef.current
+            ? Math.atan2(mouseWorldRef.current.y - player.y, mouseWorldRef.current.x - player.x)
+            : player.facing === 1
+            ? 0
+            : Math.PI;
 
         // Broadcast multiplayer presence
         mpSessionRef.current?.sendPlayerState({
@@ -3404,6 +3938,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           selectedTile: selectedToolRef.current,
           squirtGun: squirtGunEnabledRef.current,
           squirtAngle: localSquirtAngle,
+          grappleGun: grappleGunEnabledRef.current,
+          grappleActive: Boolean(localGrapple && modeRef.current === 'play'),
+          grappleX: localGrapple?.x ?? 0,
+          grappleY: localGrapple?.y ?? 0,
         });
 
         // Sky color (flat solid color, zero gradients)
@@ -3482,47 +4020,123 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           localPlayerEl.style.display = 'none';
         }
 
-        // Pure CPU HTML/DOM rendering for Squirt Guns & Water Drops (zero CSS transforms)
+        // Pure CPU HTML/DOM rendering for Admin Guns, Physics Ropes & Water Drops (zero CSS transforms)
         const hasRemoteGun = Array.from(remotePlayersRef.current.values()).some(
-          (p) => p.mode === 'play' && p.squirtGun
+          (p) => p.mode === 'play' && (p.squirtGun || p.grappleGun || p.grappleActive)
         );
-        const showLocalGun = modeRef.current === 'play' && squirtGunEnabledRef.current;
+        const showLocalSquirt = modeRef.current === 'play' && squirtGunEnabledRef.current;
+        const showLocalGrapple = modeRef.current === 'play' && grappleGunEnabledRef.current;
+        const activeLocalGrapple = showLocalGrapple ? grappleRef.current : null;
         if (
-          showLocalGun ||
+          showLocalSquirt ||
+          showLocalGrapple ||
           hasRemoteGun ||
           waterDropsRef.current.length > 0 ||
           waterBeamsRef.current.length > 0
         ) {
           const frag = document.createDocumentFragment();
-          const appendGun = (gx: number, gy: number, angle: number) => {
+          const appendGun = (gx: number, gy: number, angle: number, isGrapple: boolean) => {
             const gunEl = document.createElement('div');
             gunEl.style.position = 'absolute';
             gunEl.style.left = `${Math.round(gx + Math.cos(angle) * 12 - 5)}px`;
             gunEl.style.top = `${Math.round(gy + Math.sin(angle) * 12 - 4)}px`;
             gunEl.style.width = '10px';
             gunEl.style.height = '7px';
-            gunEl.style.backgroundColor = '#06b6d4';
-            gunEl.style.border = '1px solid #facc15';
+            gunEl.style.backgroundColor = isGrapple ? '#475569' : '#06b6d4';
+            gunEl.style.border = isGrapple ? '1px solid #f97316' : '1px solid #facc15';
             gunEl.style.pointerEvents = 'none';
             frag.appendChild(gunEl);
           };
-          if (showLocalGun) {
+          const appendNoGpuRope = (
+            sx: number,
+            sy: number,
+            ex: number,
+            ey: number,
+            ropeLen: number,
+            gx: number,
+            gy: number,
+            latched: boolean
+          ) => {
+            const dist = Math.hypot(ex - sx, ey - sy);
+            const segs = Math.max(4, Math.min(24, Math.ceil(dist / 16)));
+            const pts = sampleGrappleRopePoints(sx, sy, ex, ey, ropeLen, gx, gy, 0, segs);
+            for (const pt of pts) {
+              const dot = document.createElement('div');
+              dot.style.position = 'absolute';
+              dot.style.left = `${Math.round(pt.x - 2)}px`;
+              dot.style.top = `${Math.round(pt.y - 2)}px`;
+              dot.style.width = '4px';
+              dot.style.height = '4px';
+              dot.style.backgroundColor = latched ? '#fbbf24' : '#cbd5e1';
+              dot.style.pointerEvents = 'none';
+              frag.appendChild(dot);
+            }
+            const claw = document.createElement('div');
+            claw.style.position = 'absolute';
+            claw.style.left = `${Math.round(ex - 4)}px`;
+            claw.style.top = `${Math.round(ey - 4)}px`;
+            claw.style.width = '8px';
+            claw.style.height = '8px';
+            claw.style.backgroundColor = latched ? '#f97316' : '#f1f5f9';
+            claw.style.border = '1px solid #0f172a';
+            claw.style.pointerEvents = 'none';
+            frag.appendChild(claw);
+          };
+
+          if (showLocalSquirt) {
             const aimTarget = mouseWorldRef.current;
             const aimAngle = aimTarget
               ? Math.atan2(aimTarget.y - player.y, aimTarget.x - player.x)
               : player.facing === 1
               ? 0
               : Math.PI;
-            appendGun(player.x, player.y, aimAngle);
+            appendGun(player.x, player.y, aimAngle, false);
+          }
+          if (showLocalGrapple) {
+            const aimAngle = activeLocalGrapple
+              ? Math.atan2(activeLocalGrapple.y - player.y, activeLocalGrapple.x - player.x)
+              : mouseWorldRef.current
+              ? Math.atan2(mouseWorldRef.current.y - player.y, mouseWorldRef.current.x - player.x)
+              : player.facing === 1
+              ? 0
+              : Math.PI;
+            if (activeLocalGrapple) {
+              appendNoGpuRope(
+                player.x + Math.cos(aimAngle) * 14,
+                player.y + Math.sin(aimAngle) * 14,
+                activeLocalGrapple.x,
+                activeLocalGrapple.y,
+                activeLocalGrapple.length,
+                player.gravX,
+                player.gravY,
+                activeLocalGrapple.phase === 'latched'
+              );
+            }
+            appendGun(player.x, player.y, aimAngle, true);
           }
           for (const [uid, peer] of remotePlayersRef.current) {
-            if (peer.mode === 'play' && peer.squirtGun) {
+            if (peer.mode === 'play') {
               const vis = remoteVisualsRef.current.get(uid);
-              appendGun(
-                vis ? vis.x : peer.x,
-                vis ? vis.y : peer.y,
-                peer.squirtAngle ?? (peer.facing === 1 ? 0 : Math.PI)
-              );
+              const px = vis ? vis.x : peer.x;
+              const py = vis ? vis.y : peer.y;
+              if (peer.grappleActive && peer.grappleX !== undefined && peer.grappleY !== undefined) {
+                const dist = Math.hypot(peer.grappleX - px, peer.grappleY - py);
+                appendNoGpuRope(
+                  px,
+                  py,
+                  peer.grappleX,
+                  peer.grappleY,
+                  dist,
+                  peer.gravX,
+                  peer.gravY,
+                  true
+                );
+              }
+              if (peer.squirtGun) {
+                appendGun(px, py, peer.squirtAngle ?? (peer.facing === 1 ? 0 : Math.PI), false);
+              } else if (peer.grappleGun) {
+                appendGun(px, py, peer.squirtAngle ?? (peer.facing === 1 ? 0 : Math.PI), true);
+              }
             }
           }
           for (const beam of waterBeamsRef.current) {
@@ -3911,16 +4525,20 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       }
 
       if (modeRef.current === 'play') {
+        const isLatched = grappleRef.current?.phase === 'latched';
+        const spacePressed = spaceJustPressedRef.current;
+        spaceJustPressedRef.current = false;
         const input = {
           left: held.has('a') || held.has('arrowleft'),
           right: held.has('d') || held.has('arrowright'),
           up: held.has('w') || held.has('arrowup'),
           down: held.has('s') || held.has('arrowdown'),
           jumpHeld:
-            held.has(' ') ||
-            (player.gravY === 1 && (held.has('w') || held.has('arrowup'))) ||
-            (player.gravY === -1 && (held.has('s') || held.has('arrowdown') || held.has('w') || held.has('arrowup'))),
-          jumpJustPressed: jumpJustPressedRef.current,
+            !isLatched &&
+            (held.has(' ') ||
+              (player.gravY === 1 && (held.has('w') || held.has('arrowup'))) ||
+              (player.gravY === -1 && (held.has('s') || held.has('arrowdown') || held.has('w') || held.has('arrowup')))),
+          jumpJustPressed: !isLatched && jumpJustPressedRef.current,
         };
         jumpJustPressedRef.current = false;
 
@@ -3940,6 +4558,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             levelHeight: levelHeightRef.current,
           }
         );
+
+        stepGrapplePhysics(dt, player, held, spacePressed);
+
         if (!lowSpec && simEvents.shakeIntensity > cam.shake) {
           cam.shake = simEvents.shakeIntensity;
         }
@@ -3990,6 +4611,8 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       } else {
         // Build Mode: smooth camera panning with WASD / Arrow keys (arrows nudge selection when active)
         jumpJustPressedRef.current = false;
+        spaceJustPressedRef.current = false;
+        if (grappleRef.current) grappleRef.current = null;
         const panSpeed = 460 / CAMERA_ZOOM;
         const hasSelection = Boolean(selectionRef.current);
         if (held.has('a') || (!hasSelection && held.has('arrowleft'))) cam.x -= panSpeed * dt;
@@ -4018,11 +4641,15 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
       const shakeX = cam.shake > 0 ? (Math.random() - 0.5) * cam.shake * 2 : 0;
       const shakeY = cam.shake > 0 ? (Math.random() - 0.5) * cam.shake * 2 : 0;
 
-      const localSquirtAngle = mouseWorldRef.current
-        ? Math.atan2(mouseWorldRef.current.y - player.y, mouseWorldRef.current.x - player.x)
-        : player.facing === 1
-        ? 0
-        : Math.PI;
+      const localGrapple = grappleRef.current;
+      const localSquirtAngle =
+        localGrapple && grappleGunEnabledRef.current
+          ? Math.atan2(localGrapple.y - player.y, localGrapple.x - player.x)
+          : mouseWorldRef.current
+          ? Math.atan2(mouseWorldRef.current.y - player.y, mouseWorldRef.current.x - player.x)
+          : player.facing === 1
+          ? 0
+          : Math.PI;
 
       // Broadcast local player & cursor state to multiplayer peers
       mpSessionRef.current?.sendPlayerState({
@@ -4041,6 +4668,10 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         selectedTile: selectedToolRef.current,
         squirtGun: squirtGunEnabledRef.current,
         squirtAngle: localSquirtAngle,
+        grappleGun: grappleGunEnabledRef.current,
+        grappleActive: Boolean(localGrapple && modeRef.current === 'play'),
+        grappleX: localGrapple?.x ?? 0,
+        grappleY: localGrapple?.y ?? 0,
       });
 
       // === RENDER 2D WORLD ===
@@ -4196,6 +4827,24 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
         const activeEmote = peer.emote && peer.emoteUntil && peer.emoteUntil > nowMs ? peer.emote : null;
 
         if (peer.mode === 'play') {
+          if (peer.grappleActive && peer.grappleX !== undefined && peer.grappleY !== undefined) {
+            const rAngle = Math.atan2(peer.grappleY - vis.y, peer.grappleX - vis.x);
+            const rDist = Math.hypot(peer.grappleX - vis.x, peer.grappleY - vis.y);
+            drawGrappleRopeAndHook(
+              ctx,
+              vis.x + Math.cos(rAngle) * 14,
+              vis.y + Math.sin(rAngle) * 14,
+              peer.grappleX,
+              peer.grappleY,
+              rAngle,
+              rDist,
+              peer.gravX,
+              peer.gravY,
+              0,
+              true,
+              lowSpec
+            );
+          }
           drawCharacter(ctx, {
             x: vis.x,
             y: vis.y,
@@ -4218,6 +4867,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
               0,
               lowSpec
             );
+          } else if (peer.grappleGun) {
+            const gAngle =
+              peer.grappleActive && peer.grappleX !== undefined && peer.grappleY !== undefined
+                ? Math.atan2(peer.grappleY - vis.y, peer.grappleX - vis.x)
+                : peer.squirtAngle ?? (peer.facing === 1 ? 0 : Math.PI);
+            drawGrappleGun(ctx, vis.x, vis.y, gAngle, 0, !peer.grappleActive, lowSpec);
           }
         } else if (peer.cursorTileX !== null && peer.cursorTileY !== null) {
           const rx = peer.cursorTileX * TILE_SIZE;
@@ -4243,6 +4898,25 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
 
       // Draw Local Player Character in Play Mode (under secret foreground covers!)
       if (modeRef.current === 'play') {
+        const activeGrapple = grappleGunEnabledRef.current ? grappleRef.current : null;
+        if (activeGrapple) {
+          const ropeAngle = Math.atan2(activeGrapple.y - player.y, activeGrapple.x - player.x);
+          drawGrappleRopeAndHook(
+            ctx,
+            player.x + Math.cos(ropeAngle) * 14,
+            player.y + Math.sin(ropeAngle) * 14,
+            activeGrapple.x,
+            activeGrapple.y,
+            activeGrapple.angle,
+            activeGrapple.length,
+            player.gravX,
+            player.gravY,
+            activeGrapple.whipTime,
+            activeGrapple.phase === 'latched',
+            lowSpec
+          );
+        }
+
         const myEmote =
           localEmoteRef.current && localEmoteRef.current.until > nowMs
             ? localEmoteRef.current.text
@@ -4265,7 +4939,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           lowSpec,
         });
 
-        // Draw Admin Squirt Gun held by the player when toggled on
+        // Draw Admin Squirt Gun or Grapple Gun held by the player when toggled on
         if (squirtGunEnabledRef.current) {
           const aimPt = mouseWorldRef.current;
           const aimAngle = aimPt
@@ -4274,6 +4948,24 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
             ? 0
             : Math.PI;
           drawSquirtGun(ctx, player.x, player.y, aimAngle, squirtRecoilRef.current, lowSpec);
+        } else if (grappleGunEnabledRef.current) {
+          const aimPt = mouseWorldRef.current;
+          const aimAngle = activeGrapple
+            ? Math.atan2(activeGrapple.y - player.y, activeGrapple.x - player.x)
+            : aimPt
+            ? Math.atan2(aimPt.y - player.y, aimPt.x - player.x)
+            : player.facing === 1
+            ? 0
+            : Math.PI;
+          drawGrappleGun(
+            ctx,
+            player.x,
+            player.y,
+            aimAngle,
+            grappleRecoilRef.current,
+            !activeGrapple,
+            lowSpec
+          );
         }
       }
 
@@ -4645,6 +5337,7 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     noGpu,
     profile.avatarColor,
     profile.username,
+    stepGrapplePhysics,
     stepWaterDrops,
   ]);
 
@@ -4688,12 +5381,21 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
     }
 
     if (modeRef.current !== 'build') {
-      if (squirtGunEnabledRef.current && !adminMenuOpenRef.current && worldPt) {
-        if (e.button === 0) {
-          squirtWaterBurst(worldPt.x, worldPt.y, false);
-        } else if (e.button === 2) {
-          e.preventDefault();
-          squirtWaterBurst(worldPt.x, worldPt.y, true);
+      if (!adminMenuOpenRef.current && worldPt) {
+        if (squirtGunEnabledRef.current) {
+          if (e.button === 0) {
+            squirtWaterBurst(worldPt.x, worldPt.y, false);
+          } else if (e.button === 2) {
+            e.preventDefault();
+            squirtWaterBurst(worldPt.x, worldPt.y, true);
+          }
+        } else if (grappleGunEnabledRef.current) {
+          if (e.button === 0) {
+            fireGrappleHook(worldPt.x, worldPt.y);
+          } else if (e.button === 2) {
+            e.preventDefault();
+            detachGrapple(false);
+          }
         }
       }
       return;
@@ -4916,7 +5618,15 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   };
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLElement>) => {
-    if (modeRef.current !== 'build' || !canEditRef.current) return;
+    if (modeRef.current === 'play') {
+      const g = grappleRef.current;
+      if (grappleGunEnabledRef.current && g && g.phase === 'latched' && Math.abs(e.deltaY) >= 4) {
+        const delta = e.deltaY < 0 ? -26 : 26;
+        g.length = Math.max(GRAPPLE_MIN_LENGTH, Math.min(GRAPPLE_MAX_RANGE, g.length + delta));
+      }
+      return;
+    }
+    if (!canEditRef.current) return;
     if (selectedToolRef.current === 'select') return;
     if (Math.abs(e.deltaY) < 4) return;
     const now = performance.now();
@@ -4963,7 +5673,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           }}
           onContextMenu={(e) => e.preventDefault()}
           className={`relative w-full h-full overflow-hidden ${
-            mode === 'build' || squirtGunEnabled ? 'cursor-crosshair' : 'cursor-default'
+            mode === 'build' || squirtGunEnabled || grappleGunEnabled
+              ? 'cursor-crosshair'
+              : 'cursor-default'
           }`}
         >
           <div
@@ -5053,7 +5765,9 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
           }}
           onContextMenu={(e) => e.preventDefault()}
           className={`block w-full h-full ${lowSpec ? 'pixel-crisp' : ''} ${
-            mode === 'build' || squirtGunEnabled ? 'cursor-crosshair' : 'cursor-default'
+            mode === 'build' || squirtGunEnabled || grappleGunEnabled
+              ? 'cursor-crosshair'
+              : 'cursor-default'
           }`}
         />
       )}
@@ -5690,7 +6404,16 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
                   <div className="hidden sm:block h-3.5 w-px bg-slate-800" />
                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-300">
                     <Droplets className="w-3.5 h-3.5" />
-                    <span>Click to Squirt</span>
+                    <span>LMB Squirt · RMB Beam</span>
+                  </span>
+                </>
+              )}
+              {grappleGunEnabled && (
+                <>
+                  <div className="hidden sm:block h-3.5 w-px bg-slate-800" />
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-orange-300">
+                    <Anchor className="w-3.5 h-3.5" />
+                    <span>LMB Grapple · RMB/Space Release</span>
                   </span>
                 </>
               )}

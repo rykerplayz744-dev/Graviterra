@@ -3,6 +3,7 @@ import { LevelDoorTarget, LevelRecord, LevelTheme, PlayerProfile } from '../type
 import { fetchAllLevelsForAdmin, isLocalOnlyLevelId } from '../lib/levelService';
 import { TileSwatch } from './TileSwatch';
 import {
+  Anchor,
   DoorOpen,
   Droplets,
   Hammer,
@@ -21,10 +22,12 @@ interface AdminMenuModalProps {
   canEditCurrentLevel: boolean;
   currentLevelId?: string | null;
   squirtGunEnabled: boolean;
+  grappleGunEnabled: boolean;
   ignoreTimeLimit: boolean;
   activeDoorTarget: LevelDoorTarget | null;
   noGpu?: boolean;
   onToggleSquirtGun: (enabled: boolean) => void;
+  onToggleGrappleGun: (enabled: boolean) => void;
   onToggleIgnoreTimeLimit: (enabled: boolean) => void;
   onEquipLevelDoor: (level: LevelRecord) => void;
   onWarpToLevel: (level: LevelRecord) => void;
@@ -45,10 +48,12 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
   canEditCurrentLevel,
   currentLevelId,
   squirtGunEnabled,
+  grappleGunEnabled,
   ignoreTimeLimit,
   activeDoorTarget,
   noGpu = false,
   onToggleSquirtGun,
+  onToggleGrappleGun,
   onToggleIgnoreTimeLimit,
   onEquipLevelDoor,
   onWarpToLevel,
@@ -163,6 +168,46 @@ export const AdminMenuModal: React.FC<AdminMenuModalProps> = ({
                 <span
                   className={`inline-block h-5 w-5 rounded-full bg-slate-950 shadow transition-transform ${
                     squirtGunEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-slate-950/80 border border-slate-800">
+              <div className="flex items-start gap-3 min-w-0">
+                <div
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
+                    grappleGunEnabled
+                      ? 'bg-orange-500/20 border-orange-400/50 text-orange-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  <Anchor className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white">Grapple Gun</div>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Equips a grapple gun in Play Mode. Left-click to shoot a physics rope onto
+                    terrain, swing with A/D, reel with W/S or scroll, and press Space or right-click
+                    to release. Cannot be equipped with the Squirt Gun.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={grappleGunEnabled}
+                onClick={() => onToggleGrappleGun(!grappleGunEnabled)}
+                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                  grappleGunEnabled
+                    ? 'bg-orange-400 border-orange-300'
+                    : 'bg-slate-800 border-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 rounded-full bg-slate-950 shadow transition-transform ${
+                    grappleGunEnabled ? 'translate-x-6' : 'translate-x-1'
                   }`}
                 />
               </button>

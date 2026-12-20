@@ -40,6 +40,10 @@ interface PeerSession {
   selectedTile: string;
   squirtGun: boolean;
   squirtAngle: number;
+  grappleGun: boolean;
+  grappleActive: boolean;
+  grappleX: number;
+  grappleY: number;
 }
 
 interface LevelRoom {
@@ -93,6 +97,10 @@ function toPublicPeer(p: PeerSession) {
     selectedTile: p.selectedTile,
     squirtGun: p.squirtGun,
     squirtAngle: p.squirtAngle,
+    grappleGun: p.grappleGun,
+    grappleActive: p.grappleActive,
+    grappleX: p.grappleX,
+    grappleY: p.grappleY,
     lastSeen: Date.now(),
   };
 }
@@ -210,6 +218,10 @@ async function boot() {
           selectedTile: 'g',
           squirtGun: false,
           squirtAngle: 0,
+          grappleGun: false,
+          grappleActive: false,
+          grappleX: 0,
+          grappleY: 0,
         };
 
         room.sessions.set(uid, joined);
@@ -290,6 +302,10 @@ async function boot() {
         }
         session.squirtGun = Boolean(data.squirtGun);
         session.squirtAngle = boundNumber(data.squirtAngle, -Math.PI * 2, Math.PI * 2, 0);
+        session.grappleGun = Boolean(data.grappleGun);
+        session.grappleActive = Boolean(data.grappleActive);
+        session.grappleX = boundNumber(data.grappleX, -400, 9000, 0);
+        session.grappleY = boundNumber(data.grappleY, -400, 9000, 0);
 
         sendToRoom(room, { type: 'player:updated', player: toPublicPeer(session) }, session.uid);
         return;

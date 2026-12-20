@@ -41,9 +41,20 @@ export default function App() {
   // Admin Menu state (opened with Right Control)
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const [squirtGunEnabled, setSquirtGunEnabled] = useState(false);
+  const [grappleGunEnabled, setGrappleGunEnabled] = useState(false);
   const [ignoreTimeLimit, setIgnoreTimeLimit] = useState(false);
   const [activeDoorTarget, setActiveDoorTarget] = useState<LevelDoorTarget | null>(null);
   const equipLevelDoorHandlerRef = useRef<((level: LevelRecord) => void) | null>(null);
+
+  const handleToggleSquirtGun = useCallback((enabled: boolean) => {
+    setSquirtGunEnabled(enabled);
+    if (enabled) setGrappleGunEnabled(false);
+  }, []);
+
+  const handleToggleGrappleGun = useCallback((enabled: boolean) => {
+    setGrappleGunEnabled(enabled);
+    if (enabled) setSquirtGunEnabled(false);
+  }, []);
 
   const handleChangePerfMode = (next: PerfMode) => {
     setPerfMode(next);
@@ -277,6 +288,7 @@ export default function App() {
           startInPlayMode={startPlayMode}
           perfMode={perfMode}
           squirtGunEnabled={squirtGunEnabled}
+          grappleGunEnabled={grappleGunEnabled}
           ignoreTimeLimit={ignoreTimeLimit}
           adminMenuOpen={adminMenuOpen}
           activeDoorTarget={activeDoorTarget}
@@ -307,10 +319,12 @@ export default function App() {
           canEditCurrentLevel={canEditCurrentLevel}
           currentLevelId={activeLevel?.id ?? null}
           squirtGunEnabled={squirtGunEnabled}
+          grappleGunEnabled={grappleGunEnabled}
           ignoreTimeLimit={ignoreTimeLimit}
           activeDoorTarget={activeDoorTarget}
           noGpu={perfMode === 'nogpu'}
-          onToggleSquirtGun={setSquirtGunEnabled}
+          onToggleSquirtGun={handleToggleSquirtGun}
+          onToggleGrappleGun={handleToggleGrappleGun}
           onToggleIgnoreTimeLimit={setIgnoreTimeLimit}
           onEquipLevelDoor={handleEquipLevelDoor}
           onWarpToLevel={handleWarpToLevel}

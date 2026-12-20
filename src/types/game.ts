@@ -508,6 +508,10 @@ export interface RemotePlayer {
   selectedTile: EditorTool;
   squirtGun?: boolean;
   squirtAngle?: number;
+  grappleGun?: boolean;
+  grappleActive?: boolean;
+  grappleX?: number;
+  grappleY?: number;
   emote?: string | null;
   emoteUntil?: number;
   lastSeen: number;
