@@ -9,6 +9,7 @@ import {
   MAX_LEVEL_WIDTH,
   MIN_LEVEL_HEIGHT,
   MIN_LEVEL_WIDTH,
+  ManagedAccountRecord,
   PlayerProfile,
   VERTICAL_LEVEL_WIDTH,
   formatClearTime,
@@ -47,6 +48,7 @@ import {
 import { PerfMode } from '../lib/preferences';
 import { GraviterraLogo } from './GraviterraLogo';
 import { LevelThumbnail } from './LevelThumbnail';
+import { FriendAccountsModal } from './FriendAccountsModal';
 import {
   AlertTriangle,
   Check,
@@ -63,6 +65,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Shield,
   Timer,
   Trash2,
   Trophy,
@@ -74,6 +77,8 @@ import {
 
 interface LobbyScreenProps {
   profile: PlayerProfile;
+  managedAccountIds: string[];
+  onManagedAccountsChange: (accounts: ManagedAccountRecord[]) => void;
   perfMode: PerfMode;
   needsSchemaSetup: boolean;
   onNeedsSchemaSetupChange: (val: boolean) => void;
@@ -99,6 +104,8 @@ const LEVEL_LENGTH_OPTIONS: Array<{ size: number; horizontalLabel: string; verti
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   profile,
+  managedAccountIds,
+  onManagedAccountsChange,
   perfMode,
   needsSchemaSetup,
   onNeedsSchemaSetupChange,
@@ -107,6 +114,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   onOpenLevel,
 }) => {
   const [activeTab, setActiveTab] = useState<'server' | 'mine'>('server');
+  const [showFriendAccountsModal, setShowFriendAccountsModal] = useState(false);
   const [publicLevels, setPublicLevels] = useState<LevelRecord[]>([]);
   const [myLevels, setMyLevels] = useState<LevelRecord[]>([]);
   const [loadedMineOnce, setLoadedMineOnce] = useState(false);
@@ -553,18 +561,35 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         </nav>
 
         <div className="shrink-0 flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              setImportError(null);
-              setImportStatus(null);
-              setShowImportModal(true);
-            }}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5 text-amber-400" />
-            <span>Import from Firebase</span>
-          </button>
+          {!profile.isManagedAccount && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowFriendAccountsModal(true)}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-sky-500/40 text-sky-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Shield className="w-3.5 h-3.5 text-sky-400" />
+                <span>Friend Accounts</span>
+                {managedAccountIds.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 font-mono-num text-[10px]">
+                    {managedAccountIds.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setImportError(null);
+                  setImportStatus(null);
+                  setShowImportModal(true);
+                }}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-amber-400" />
+                <span>Import from Firebase</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => setShowCreateModal(true)}
@@ -750,8 +775,15 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                   Object.keys(lvl.tiles).length +
                   Object.keys(lvl.bgTiles ?? {}).length +
                   Object.keys(lvl.fgTiles ?? {}).length;
-                const isOwner = lvl.ownerId === profile.uid;
-                const canEdit = isOwner || (lvl.isPublic && lvl.allowCollab);
+                const isManagedFriendLevel = managedAccountIds.includes(lvl.ownerId);
+                const isOwner = lvl.ownerId === profile.uid || isManagedFriendLevel;
+                const isManagersOwnLevel = Boolean(
+                  profile.isManagedAccount &&
+                    profile.managerId &&
+                    lvl.ownerId === profile.managerId
+                );
+                const canEdit =
+                  !isManagersOwnLevel && (isOwner || (lvl.isPublic && lvl.allowCollab));
 
                 return (
                   <article
@@ -780,9 +812,16 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                     <div className="p-4 flex-1 flex flex-col justify-between gap-4">
                       <div className="space-y-1">
                         <div className="flex items-start justify-between gap-2">
-                          <h3 className="font-display text-base font-bold text-white truncate">
-                            {lvl.title}
-                          </h3>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <h3 className="font-display text-base font-bold text-white truncate">
+                              {lvl.title}
+                            </h3>
+                            {isManagedFriendLevel && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/35 text-[10px] font-semibold text-sky-300 shrink-0">
+                                Managed
+                              </span>
+                            )}
+                          </div>
                           {onlineCount > 0 && (
                             <span className="text-xs font-mono-num text-emerald-400 shrink-0 flex items-center gap-1">
                               <Users className="w-3.5 h-3.5" />
@@ -1219,6 +1258,14 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             </div>
 
             <form onSubmit={handleSaveProfile} className="space-y-4">
+              {profile.isManagedAccount && profile.loginUsername && (
+                <div className="px-3 py-2 rounded-lg bg-sky-950/60 border border-sky-500/35 text-xs text-sky-200 flex items-center justify-between gap-2">
+                  <span>Friend Account Login</span>
+                  <span className="font-mono-num font-bold text-white">
+                    @{profile.loginUsername}
+                  </span>
+                </div>
+              )}
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-slate-300">Display Handle</label>
                 <input
@@ -1407,6 +1454,18 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {!profile.isManagedAccount && (
+        <FriendAccountsModal
+          open={showFriendAccountsModal}
+          profile={profile}
+          noGpu={perfMode === 'nogpu'}
+          onClose={() => setShowFriendAccountsModal(false)}
+          onOpenLevel={onOpenLevel}
+          onAccountsChanged={onManagedAccountsChange}
+          onLevelsMutated={() => void loadTabLevels(activeTab, false)}
+        />
       )}
     </div>
   );

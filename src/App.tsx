@@ -6,8 +6,17 @@ import {
   ensureUserAccount,
   getLevelById,
 } from './lib/levelService';
+import {
+  fetchManagedAccounts,
+  verifyManagedAccountStatus,
+} from './lib/managedAccounts';
 import { PerfMode, readPerfModeCookie, writePerfModeCookie } from './lib/preferences';
-import { LevelDoorTarget, LevelRecord, PlayerProfile } from './types/game';
+import {
+  LevelDoorTarget,
+  LevelRecord,
+  ManagedAccountRecord,
+  PlayerProfile,
+} from './types/game';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
 import { LobbyScreen } from './components/LobbyScreen';
@@ -19,6 +28,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<PlayerProfile | null>(null);
+  const [managedAccountIds, setManagedAccountIds] = useState<string[]>([]);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [needsSchemaSetup, setNeedsSchemaSetup] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
@@ -58,9 +68,9 @@ export default function App() {
       setAuthReady(true);
       if (!nextUser) {
         setProfile(null);
+        setManagedAccountIds([]);
         setActiveLevel(null);
         setNeedsSchemaSetup(false);
-        setAccountError(null);
         setAdminMenuOpen(false);
       }
     });
@@ -99,10 +109,50 @@ export default function App() {
 
     void (async () => {
       try {
-        const playerProfile = await ensureUserAccount(user);
+        // Verify whether this session is a managed friend account and whether it is still active
+        const managedStatus = await verifyManagedAccountStatus(user);
         if (canceled) return;
+        if (managedStatus.isManaged && !managedStatus.active) {
+          setAccountError(
+            managedStatus.reason || 'This friend account has been paused or removed by its manager.'
+          );
+          setProfile(null);
+          setManagedAccountIds([]);
+          await supabase.auth.signOut();
+          return;
+        }
+
+        const baseProfile = await ensureUserAccount(user);
+        if (canceled) return;
+        const playerProfile: PlayerProfile = managedStatus.isManaged && managedStatus.record
+          ? {
+              ...baseProfile,
+              isManagedAccount: true,
+              managerId: managedStatus.record.managerId,
+              loginUsername: managedStatus.record.loginUsername,
+            }
+          : {
+              ...baseProfile,
+              isManagedAccount: false,
+              managerId: null,
+              loginUsername: null,
+            };
+
         setProfile(playerProfile);
         setNeedsSchemaSetup(false);
+
+        if (!playerProfile.isManagedAccount) {
+          try {
+            const managedRes = await fetchManagedAccounts(user.id);
+            if (!canceled) {
+              setManagedAccountIds(managedRes.accounts.map((a) => a.id));
+            }
+          } catch {
+            if (!canceled) setManagedAccountIds([]);
+          }
+        } else {
+          setManagedAccountIds([]);
+        }
 
         // Deep-link support (?level=lvl_...) so shared links drop friends right into the room
         const params = new URLSearchParams(window.location.search);
@@ -111,8 +161,13 @@ export default function App() {
           try {
             const found = await getLevelById(sharedId);
             if (!canceled && found) {
+              const isManagersLevel = Boolean(
+                playerProfile.isManagedAccount &&
+                  playerProfile.managerId &&
+                  found.ownerId === playerProfile.managerId
+              );
               setActiveLevel(found);
-              setStartPlayMode(false);
+              setStartPlayMode(isManagersLevel);
             }
           } catch {
             // Non-fatal deep link fetch failure
@@ -139,6 +194,10 @@ export default function App() {
       canceled = true;
     };
   }, [authReady, user]);
+
+  const handleManagedAccountsChange = useCallback((accounts: ManagedAccountRecord[]) => {
+    setManagedAccountIds(accounts.map((a) => a.id));
+  }, []);
 
   const handleOpenLevel = useCallback((level: LevelRecord, playMode: boolean) => {
     setActiveLevel(level);
@@ -177,10 +236,19 @@ export default function App() {
     window.history.replaceState({}, '', url.toString());
   }, []);
 
+  const isManagersOwnLevel = Boolean(
+    activeLevel &&
+      profile?.isManagedAccount &&
+      profile.managerId &&
+      activeLevel.ownerId === profile.managerId
+  );
   const canEditCurrentLevel = Boolean(
     activeLevel &&
       profile &&
-      (activeLevel.ownerId === profile.uid || (activeLevel.isPublic && activeLevel.allowCollab))
+      !isManagersOwnLevel &&
+      (activeLevel.ownerId === profile.uid ||
+        managedAccountIds.includes(activeLevel.ownerId) ||
+        (activeLevel.isPublic && activeLevel.allowCollab))
   );
 
   if (!authReady || (user && loadingProfile && !profile)) {
@@ -205,6 +273,7 @@ export default function App() {
           key={`${activeLevel.id}-${warpNonce}`}
           initialLevel={activeLevel}
           profile={profile}
+          managedAccountIds={managedAccountIds}
           startInPlayMode={startPlayMode}
           perfMode={perfMode}
           squirtGunEnabled={squirtGunEnabled}
@@ -219,6 +288,8 @@ export default function App() {
       ) : (
         <LobbyScreen
           profile={profile}
+          managedAccountIds={managedAccountIds}
+          onManagedAccountsChange={handleManagedAccountsChange}
           perfMode={perfMode}
           needsSchemaSetup={needsSchemaSetup}
           onNeedsSchemaSetupChange={setNeedsSchemaSetup}

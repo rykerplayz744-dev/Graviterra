@@ -431,6 +431,20 @@ export interface PlayerProfile {
   username: string;
   avatarColor: string;
   levelsCreated: number;
+  isManagedAccount?: boolean;
+  managerId?: string | null;
+  loginUsername?: string | null;
+}
+
+export interface ManagedAccountRecord {
+  id: string;
+  managerId: string;
+  loginUsername: string;
+  displayName: string;
+  avatarColor: string;
+  isDisabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface LevelDoorTarget {

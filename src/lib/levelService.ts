@@ -440,7 +440,7 @@ export function clearLocalLevelDraft(levelId: string): void {
   }
 }
 
-interface SupabaseLevelRow {
+export interface SupabaseLevelRow {
   id: string;
   title: string;
   theme: string;
@@ -463,7 +463,7 @@ interface SupabaseLevelRow {
   updated_at?: string;
 }
 
-function rowToLevel(row: SupabaseLevelRow): LevelRecord {
+export function rowToLevel(row: SupabaseLevelRow): LevelRecord {
   const { isVertical, height } = extractVerticalMetaFromDb(row.bg_tiles, row.height);
   const width = isVertical ? VERTICAL_LEVEL_WIDTH : sanitizeLevelWidth(row.width);
   const cleanTiles = sanitizeTilesMap(row.tiles ?? {}, width, height);

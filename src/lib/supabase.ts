@@ -31,6 +31,48 @@ export const supabase: SupabaseClient = createClient(
   }
 );
 
+export function createEphemeralSupabaseClient(): SupabaseClient {
+  return createClient(
+    SUPABASE_URL || 'https://placeholder.supabase.co',
+    SUPABASE_KEY || 'placeholder-key',
+    {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+        storageKey: `graviterra_ephemeral_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+      },
+    }
+  );
+}
+
+export function isMissingManagedAccountsError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : '';
+  const msg = (
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' && error !== null && 'message' in error
+      ? String((error as { message?: unknown }).message)
+      : String(error)
+  ).toLowerCase();
+
+  if (msg.includes('managed_accounts')) {
+    return (
+      code === '42P01' ||
+      code === 'PGRST205' ||
+      code === 'PGRST204' ||
+      msg.includes('could not find the table') ||
+      msg.includes('does not exist') ||
+      msg.includes('schema cache')
+    );
+  }
+  return false;
+}
+
 export function isMissingSchemaError(error: unknown): boolean {
   if (!error) return false;
   const code =
@@ -52,6 +94,7 @@ export function isMissingSchemaError(error: unknown): boolean {
     msg.includes('could not find the table') ||
     msg.includes('relation "public.levels" does not exist') ||
     msg.includes('relation "public.profiles" does not exist') ||
+    msg.includes('relation "public.managed_accounts" does not exist') ||
     msg.includes('schema cache')
   );
 }

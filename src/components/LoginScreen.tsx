@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { sanitizeUsername } from '../lib/levelService';
+import { isManagedSyntheticEmail, resolveSignInIdentifier } from '../lib/managedAccounts';
 import { PerfMode } from '../lib/preferences';
 import { GraviterraLogo } from './GraviterraLogo';
 import { ArrowRight, Cpu, Loader2, MonitorOff } from 'lucide-react';
@@ -19,7 +20,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   accountError,
 }) => {
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [username, setUsername] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -47,8 +48,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       return;
     }
 
-    const cleanEmail = email.trim();
-    if (!cleanEmail || !password) return;
+    const cleanIdentifier = identifier.trim();
+    if (!cleanIdentifier || !password) return;
 
     setSubmitting(true);
     setError(null);
@@ -56,9 +57,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     try {
       if (authMode === 'signup') {
-        const cleanHandle = sanitizeUsername(username || cleanEmail.split('@')[0]);
+        if (!cleanIdentifier.includes('@')) {
+          throw new Error(
+            'Enter a valid email address to create a new account. Friend username accounts can be created inside a signed-in account.'
+          );
+        }
+        if (isManagedSyntheticEmail(cleanIdentifier)) {
+          throw new Error('That email domain is reserved for managed friend accounts.');
+        }
+        const cleanHandle = sanitizeUsername(username || cleanIdentifier.split('@')[0]);
         const { data, error: signUpError } = await supabase.auth.signUp({
-          email: cleanEmail,
+          email: cleanIdentifier,
           password,
           options: {
             data: {
@@ -74,11 +83,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           setAuthMode('signin');
         }
       } else {
+        const resolved = resolveSignInIdentifier(cleanIdentifier);
+        if (!resolved.ok) {
+          throw new Error(resolved.error);
+        }
+        if (!resolved.isUsernameLogin && isManagedSyntheticEmail(resolved.email)) {
+          throw new Error('Sign in with your friend login username (without the domain).');
+        }
         const { error: signInError } = await supabase.auth.signInWithPassword({
-          email: cleanEmail,
+          email: resolved.email,
           password,
         });
-        if (signInError) throw signInError;
+        if (signInError) {
+          if (
+            resolved.isUsernameLogin &&
+            signInError.message.toLowerCase().includes('invalid login credentials')
+          ) {
+            throw new Error(
+              'Invalid username or password. Email accounts must sign in using their email address.'
+            );
+          }
+          throw signInError;
+        }
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to sign in right now.';
@@ -178,12 +204,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 />
               )}
               <input
-                type="email"
+                type={authMode === 'signup' ? 'email' : 'text'}
                 required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Email address"
-                autoComplete="email"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                placeholder={
+                  authMode === 'signup' ? 'Email address' : 'Email address / Username'
+                }
+                autoComplete={authMode === 'signup' ? 'email' : 'username'}
+                spellCheck={false}
                 className="w-full px-4 py-2.5 rounded-xl bg-slate-900/95 border border-slate-700/80 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-400"
               />
               <input

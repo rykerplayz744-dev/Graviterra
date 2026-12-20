@@ -1,4 +1,5 @@
 -- Graviterra Supabase Schema & Row Level Security
+-- Safe to re-run on existing databases (preserves all existing profiles & levels).
 -- Paste this entire script into Supabase -> SQL Editor -> New Query -> Run
 
 -- 1. Public Player Profiles (PII like email stays private in auth.users)
@@ -13,11 +14,91 @@ create table if not exists public.profiles (
 
 alter table public.profiles enable row level security;
 
+-- 2. Managed Friend Accounts (Sub-accounts created by an email account so friends can log in with a username)
+create table if not exists public.managed_accounts (
+  id uuid primary key references auth.users(id) on delete cascade,
+  manager_id uuid not null references auth.users(id) on delete cascade,
+  login_username text not null unique check (login_username ~ '^[a-z0-9][a-z0-9_-]{2,23}$'),
+  display_name text not null default 'Explorer' check (char_length(display_name) between 2 and 24),
+  avatar_color text not null default '#38bdf8' check (avatar_color ~ '^#[0-9a-fA-F]{6}$'),
+  is_disabled boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_managed_accounts_manager on public.managed_accounts (manager_id, created_at desc);
+
+alter table public.managed_accounts enable row level security;
+
+-- Helper: true when the signed-in user is the manager of target_uid
+create or replace function public.is_manager_of(target_uid uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.managed_accounts m
+    where m.id = target_uid
+      and m.manager_id = auth.uid()
+  );
+$$;
+
+-- Helper: true when the signed-in user is a managed friend account created by owner_uid
+create or replace function public.is_managed_by(owner_uid uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.managed_accounts m
+    where m.id = auth.uid()
+      and m.manager_id = owner_uid
+  );
+$$;
+
+-- Helper: true when an auth email belongs to a managed friend account
+create or replace function public.is_managed_email(email text)
+returns boolean
+language sql
+immutable
+as $$
+  select lower(coalesce(email, '')) like '%@%.supabase.co'
+      or lower(coalesce(email, '')) like '%@supabase.co'
+      or lower(coalesce(email, '')) like '%@friend.graviterra.app';
+$$;
+
+-- Helper: true for regular email accounts, or active (non-disabled) managed friend accounts
+create or replace function public.is_active_account()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select case
+    when public.is_managed_email(auth.jwt() ->> 'email') then
+      exists (
+        select 1
+        from public.managed_accounts m
+        where m.id = auth.uid()
+          and m.is_disabled = false
+      )
+    else true
+  end;
+$$;
+
+-- Profiles RLS Policies
 drop policy if exists "Authenticated users can read profiles" on public.profiles;
 create policy "Authenticated users can read profiles"
   on public.profiles for select
   to authenticated
-  using (true);
+  using (public.is_active_account() or auth.uid() = id);
 
 drop policy if exists "Users can insert their own profile" on public.profiles;
 create policy "Users can insert their own profile"
@@ -29,10 +110,120 @@ drop policy if exists "Users can update their own profile" on public.profiles;
 create policy "Users can update their own profile"
   on public.profiles for update
   to authenticated
-  using (auth.uid() = id)
-  with check (auth.uid() = id);
+  using ((auth.uid() = id and public.is_active_account()) or public.is_manager_of(id))
+  with check ((auth.uid() = id and public.is_active_account()) or public.is_manager_of(id));
 
--- 2. Levels Table
+-- Managed Accounts RLS Policies & Integrity Triggers
+drop policy if exists "Read managed accounts" on public.managed_accounts;
+create policy "Read managed accounts"
+  on public.managed_accounts for select
+  to authenticated
+  using (manager_id = auth.uid() or id = auth.uid());
+
+drop policy if exists "Managers can create managed accounts" on public.managed_accounts;
+create policy "Managers can create managed accounts"
+  on public.managed_accounts for insert
+  to authenticated
+  with check (
+    manager_id = auth.uid()
+    and not public.is_managed_email(auth.jwt() ->> 'email')
+  );
+
+drop policy if exists "Managers can update managed accounts" on public.managed_accounts;
+create policy "Managers can update managed accounts"
+  on public.managed_accounts for update
+  to authenticated
+  using (manager_id = auth.uid())
+  with check (manager_id = auth.uid());
+
+drop policy if exists "Managers can delete managed accounts" on public.managed_accounts;
+create policy "Managers can delete managed accounts"
+  on public.managed_accounts for delete
+  to authenticated
+  using (manager_id = auth.uid());
+
+create or replace function public.enforce_managed_account_insert()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_target_email text;
+  v_target_manager text;
+begin
+  if public.is_managed_email(auth.jwt() ->> 'email') then
+    raise exception 'Managed friend accounts cannot create other accounts.';
+  end if;
+
+  if new.manager_id <> auth.uid() then
+    raise exception 'Manager ID must match signed-in account.';
+  end if;
+
+  if new.id = auth.uid() then
+    raise exception 'Cannot register your own account as a managed account.';
+  end if;
+
+  new.login_username := lower(trim(new.login_username));
+
+  select u.email, u.raw_user_meta_data ->> 'manager_id'
+    into v_target_email, v_target_manager
+  from auth.users u
+  where u.id = new.id;
+
+  if not found then
+    raise exception 'Target account does not exist.';
+  end if;
+
+  if not public.is_managed_email(v_target_email)
+     or split_part(lower(coalesce(v_target_email, '')), '@', 1) <> new.login_username
+  then
+    raise exception 'Target account does not match managed login username.';
+  end if;
+
+  if v_target_manager is distinct from auth.uid()::text then
+    raise exception 'Target account was not created by this manager.';
+  end if;
+
+  new.created_at := now();
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_enforce_managed_account_insert on public.managed_accounts;
+create trigger trg_enforce_managed_account_insert
+  before insert on public.managed_accounts
+  for each row
+  execute function public.enforce_managed_account_insert();
+
+create or replace function public.enforce_managed_account_update()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.id <> old.id
+    or new.manager_id <> old.manager_id
+    or new.login_username <> old.login_username
+    or new.created_at <> old.created_at
+  then
+    raise exception 'Immutable managed account fields cannot be changed.';
+  end if;
+
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_enforce_managed_account_update on public.managed_accounts;
+create trigger trg_enforce_managed_account_update
+  before update on public.managed_accounts
+  for each row
+  execute function public.enforce_managed_account_update();
+
+-- 3. Levels Table
 create table if not exists public.levels (
   id text primary key check (char_length(id) between 4 and 80),
   title text not null check (char_length(title) between 1 and 60),
@@ -65,28 +256,48 @@ drop policy if exists "Read public or owned levels" on public.levels;
 create policy "Read public or owned levels"
   on public.levels for select
   to authenticated
-  using (is_public = true or owner_id = auth.uid());
+  using (
+    public.is_active_account()
+    and (is_public = true or owner_id = auth.uid() or public.is_manager_of(owner_id))
+  );
 
 drop policy if exists "Owners can create levels" on public.levels;
 create policy "Owners can create levels"
   on public.levels for insert
   to authenticated
-  with check (owner_id = auth.uid());
+  with check (public.is_active_account() and owner_id = auth.uid());
 
 drop policy if exists "Owners or collaborators can update levels" on public.levels;
 create policy "Owners or collaborators can update levels"
   on public.levels for update
   to authenticated
-  using (owner_id = auth.uid() or (is_public = true and allow_collab = true))
-  with check (owner_id = auth.uid() or (is_public = true and allow_collab = true));
+  using (
+    public.is_active_account()
+    and (
+      owner_id = auth.uid()
+      or public.is_manager_of(owner_id)
+      or (is_public = true and allow_collab = true and not public.is_managed_by(owner_id))
+    )
+  )
+  with check (
+    public.is_active_account()
+    and (
+      owner_id = auth.uid()
+      or public.is_manager_of(owner_id)
+      or (is_public = true and allow_collab = true and not public.is_managed_by(owner_id))
+    )
+  );
 
 drop policy if exists "Owners can delete levels" on public.levels;
 create policy "Owners can delete levels"
   on public.levels for delete
   to authenticated
-  using (owner_id = auth.uid());
+  using (
+    public.is_active_account()
+    and (owner_id = auth.uid() or public.is_manager_of(owner_id))
+  );
 
--- 3. Protect Owner-Only Columns from Collaborator Edits
+-- 4. Protect Owner-Only Columns from Collaborator Edits & Block Managed Accounts on Manager Levels
 create or replace function public.enforce_level_update_permissions()
 returns trigger
 language plpgsql
@@ -99,7 +310,11 @@ begin
     return new;
   end if;
 
-  if old.owner_id <> auth.uid() then
+  if public.is_managed_by(old.owner_id) then
+    raise exception 'Managed friend accounts cannot modify their manager''s levels.';
+  end if;
+
+  if old.owner_id <> auth.uid() and not public.is_manager_of(old.owner_id) then
     -- Collaborators may only edit tiles / bg_tiles (and reset best_time when tiles change)
     if new.id <> old.id
       or new.owner_id <> old.owner_id
@@ -118,7 +333,7 @@ begin
       raise exception 'Only the level owner can modify level settings or ownership.';
     end if;
   else
-    -- Even owners cannot reassign ownership or mutate id/created_at
+    -- Even owners and managers cannot reassign ownership or mutate id/created_at
     if new.id <> old.id or new.owner_id <> old.owner_id or new.created_at <> old.created_at then
       raise exception 'Immutable level fields cannot be changed.';
     end if;
@@ -135,7 +350,7 @@ create trigger trg_enforce_level_update_permissions
   for each row
   execute function public.enforce_level_update_permissions();
 
--- 4. Atomic Fastest Clear Record Submission RPC
+-- 5. Atomic Fastest Clear Record Submission RPC
 create or replace function public.submit_fastest_clear(
   p_level_id text,
   p_clear_time_ms integer
@@ -158,7 +373,7 @@ declare
   v_owner_id uuid;
   v_is_public boolean;
 begin
-  if v_uid is null then
+  if v_uid is null or not public.is_active_account() then
     raise exception 'Authentication required.';
   end if;
 
@@ -174,7 +389,7 @@ begin
     return;
   end if;
 
-  if not v_is_public and v_owner_id <> v_uid then
+  if not v_is_public and v_owner_id <> v_uid and not public.is_manager_of(v_owner_id) then
     raise exception 'Permission denied.';
   end if;
 
@@ -199,13 +414,18 @@ end;
 $$;
 
 grant execute on function public.submit_fastest_clear(text, integer) to authenticated;
+grant execute on function public.is_manager_of(uuid) to authenticated;
+grant execute on function public.is_managed_by(uuid) to authenticated;
+grant execute on function public.is_managed_email(text) to authenticated;
+grant execute on function public.is_active_account() to authenticated;
 
--- 5. Grant Table Privileges to Authenticated Users (Row Level Security still enforces every row check)
+-- 6. Grant Table Privileges to Authenticated Users (Row Level Security still enforces every row check)
 grant usage on schema public to authenticated;
 grant select, insert, update on table public.profiles to authenticated;
+grant select, insert, update, delete on table public.managed_accounts to authenticated;
 grant select, insert, update, delete on table public.levels to authenticated;
 
--- 6. Enable Realtime updates for levels table
+-- 7. Enable Realtime updates for levels table
 do $$
 begin
   if not exists (

@@ -200,6 +200,7 @@ function getBrushFootprint(
 interface GameWorkspaceProps {
   initialLevel: LevelRecord;
   profile: PlayerProfile;
+  managedAccountIds?: string[];
   startInPlayMode: boolean;
   perfMode: PerfMode;
   squirtGunEnabled?: boolean;
@@ -388,6 +389,7 @@ function drawWaterDrop(
 export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   initialLevel,
   profile,
+  managedAccountIds = [],
   startInPlayMode,
   perfMode,
   squirtGunEnabled = false,
@@ -402,8 +404,12 @@ export const GameWorkspace: React.FC<GameWorkspaceProps> = ({
   const lowSpec = perfMode === 'low';
   const noGpu = perfMode === 'nogpu';
   const [levelMeta, setLevelMeta] = useState<LevelRecord>(initialLevel);
-  const isOwner = levelMeta.ownerId === profile.uid;
-  const canEdit = isOwner || (levelMeta.isPublic && levelMeta.allowCollab);
+  const isManagedFriendLevel = managedAccountIds.includes(levelMeta.ownerId);
+  const isManagersOwnLevel = Boolean(
+    profile.isManagedAccount && profile.managerId && levelMeta.ownerId === profile.managerId
+  );
+  const isOwner = levelMeta.ownerId === profile.uid || isManagedFriendLevel;
+  const canEdit = !isManagersOwnLevel && (isOwner || (levelMeta.isPublic && levelMeta.allowCollab));
 
   const [mode, setMode] = useState<PlayMode>(
     startInPlayMode || !canEdit ? 'play' : 'build'
