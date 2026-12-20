@@ -438,3 +438,10 @@ begin
     alter publication supabase_realtime add table public.levels;
   end if;
 end $$;
+
+-- 8. Confirm any pending managed friend accounts created while "Confirm email" was still enabled
+update auth.users
+   set email_confirmed_at = now()
+ where public.is_managed_email(email)
+   and email_confirmed_at is null;
+
